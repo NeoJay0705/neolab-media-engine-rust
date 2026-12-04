@@ -1,6 +1,6 @@
 # rust-port — M2 design addendum (PROXY protocol, SIGHUP credential reload)
 
-Status: DRAFT, round 3 (2026-12-04). Round 2 applies the read-only review by review-agent-fable (findings F-01–F-15, §7). Round 3: the user delegated every choice except requirement conflicts and cost (§0.2). Pending: Q1 and M2-N1 only.
+Status: CONFIRMED by the user on 2026-12-04 (Q1 go, M2-N1 accepted, rest as decided in §0.2). History: round 3 (2026-12-04). Round 2 applies the read-only review by review-agent-fable (findings F-01–F-15, §7). Round 3: the user delegated every choice except requirement conflicts and cost (§0.2). Pending: Q1 and M2-N1 only.
 Base: requirements `docs/20261204-1158_rust-port_requirements.md` §6 M2; design `docs/20261204-1255_rust-port_design.md` (rules P1–P7, N1–N6, R4 apply unchanged); traceability `docs/20261204-1255_rust-port_traceability.md`.
 `node:` paths are relative to the Node engine repository at tag `v0.1.0`.
 
@@ -8,7 +8,7 @@ Base: requirements `docs/20261204-1158_rust-port_requirements.md` §6 M2; design
 
 | # | Item | State |
 |---|---|---|
-| C1 | M1 go by the user (requirements §6; report `docs/20261204-2100_rust-port_M1-comparison_report.md`) | pending (Q1) |
+| C1 | M1 go by the user (requirements §6; report `docs/20261204-2100_rust-port_M1-comparison_report.md`) | go (user, 2026-12-04) |
 | C2 | M1 acceptance still holds at `883e1b2` | checked 2026-12-04 21:2x: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean; `cargo test` 63 suites / 600 tests pass. Uncommitted since then: this document and a note in the report (docs only) |
 | C3 | `$NODE_ENGINE_DIR/dist` is built from the `v0.1.0` sources (used by the Node parity checks, as in M1) | checked in M2-T1 |
 
@@ -25,11 +25,11 @@ Base: requirements `docs/20261204-1158_rust-port_requirements.md` §6 M2; design
 
 | # | Decision | Reason |
 |---|---|---|
-| Q1 | **Asked** | Requirements §6 makes go/no-go the user's decision, and "go" commits the cost of M2–M5 |
+| Q1 | **Go** (user, 2026-12-04) — asked because | Requirements §6 makes go/no-go the user's decision, and "go" commits the cost of M2–M5 |
 | Q2 | Keep M2 → M3 → M4 → M5 (decided) | The confirmed order; moving M5 changes requirements §6 and cannot pass M5 acceptance before M3 |
 | Q3 | Not investigated (decided) | No requirement uses the per-stream CPU figure; the go/no-go rests on capacity, which holds by both figures |
 | Q4 | Information only | — |
-| M2-N1 | **Asked** | A new deviation from C3 at run time; design R4 was accepted on the ground that the failure is at start only (requirements S4: deviations need the user's approval); the alternative is a cost |
+| M2-N1 | **Accepted** (user, 2026-12-04) — asked because | A new deviation from C3 at run time; design R4 was accepted on the ground that the failure is at start only (requirements S4: deviations need the user's approval); the alternative is a cost |
 | M2-N2, §2–§6 | Accepted (decided) | Follow C3 / P2 and the review; no requirement conflict, no extra cost beyond M2 scope |
 
 ## 1. Decisions

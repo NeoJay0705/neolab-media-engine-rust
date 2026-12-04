@@ -87,8 +87,18 @@ Totals: 68 files, 797 cases (inventory of 2026-12-04). M1: 46 files fully or par
 |---|---|
 | `jsfmt`, `nodeerr` against Node-produced vectors | design P2 |
 | enhanced (E-RTMP) packet → `protocol_error` | M1-only behavior (requirements §6), no Node test |
-| SIGHUP → `info` log, process keeps running | M1-only behavior, no Node test |
-| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test |
+| SIGHUP → `info` log, process keeps running | M1-only behavior, no Node test; removed in M2 (reload) |
+| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test; the `proxyProtocol` rejections are removed in M2 |
+
+M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
+
+| Test | Why |
+|---|---|
+| `ProxyParser` parity with the live Node parser (test headers, seeded mutations, address corpus) | byte-level edges and Node address forms not in `proxy.test.ts` |
+| peer-address form (`%<ifname>` for link-local peers) | M2-N2, no Node test |
+| `ignoredKeys` parity with the live Node module | `ignored` log field; `reload.test.ts` covers few key paths |
+| header timer cleanup (`tests/handshake_timers.rs`) | leaked timers are invisible to Node tests |
+| `tests/main_proxy.rs` (release binary) | PROXY path, TLS over the prefixed stream and `close()` with pending sockets in the binary; no BB file exists in Node |
 
 ## 3. Node requirements
 
@@ -98,7 +108,7 @@ Totals: 68 files, 797 cases (inventory of 2026-12-04). M1: 46 files fully or par
 | R3.1, R3.3–R3.6 ingest, timeouts | M1 | RT rtmp-timeouts, rtmp-close, media-parse; DF (hls-e2e flows) |
 | R3.2 RTMPS | M1 | BB p2-tls |
 | R3.7, R3.8 limits | M1 | RT rtmp-limits; BB p5-process |
-| R3.9 PROXY | M2 | RT proxy, rtmp-proxy (no BB case exists in Node) |
+| R3.9 PROXY | M2 | RT proxy, rtmp-proxy (no BB case exists in Node); RO parser parity, `main_proxy` |
 | R3.10–R3.16 ingest compatibility | M1 | RT timeline, media-timeline-pipeline, media-aac, media-timing, rtmp-protocol; BB e2e/ingest-compat; DF |
 | R3.17–R3.20 E-RTMP | M1: connect `_result` (RT ertmp-connect, 4 cases), enhanced packets → `protocol_error` (RO); M3: full | M3: RT ertmp-*, multitrack, audio-source; BB e2e/ertmp-e2e |
 | R3.21 HDR | M1 (H.264), M3 (HEVC, AV1, E-RTMP Metadata) | RT codec-config; DF |
@@ -113,7 +123,7 @@ Totals: 68 files, 797 cases (inventory of 2026-12-04). M1: 46 files fully or par
 | R7.1–R7.8 metadata | M1 (M3: transcoded renditions and gaps produced; M4: recording messages) | RT metadata-*, p5-output; BB p3-process, e2e/metadata-builder V1; DF. M4: RT recording-hub |
 | R8.1, R8.2 control API | M1 | BB p2-process, p2-backend, p3-process |
 | R9.1–R9.6 lifecycle, drain | M1 (M4: recording flush on shutdown) | BB main, p2-process, p5-process. M4: BB recording-process |
-| R9.7 credential reload | M2 | BB p7-reload; RT reload |
+| R9.7 credential reload | M2 | BB p7-reload; RT reload; RO `ignoredKeys` parity |
 | R10.1, R10.4, R10.7 metrics, logs | M1 (minus D1) | BB metrics-process, p5-process; RT metrics-registry, log |
 | R10.6 operational metrics | M1 (M2: reload metric; M3: transcoding values; M4: recording values) | M1: BB p5-process, recording-process (line 221). Later: BB p7-reload, transcode-process, recording-process |
 | R10.2, R10.3, R10.5 load tools, measurement | M1 | Node load tool with design H3; requirements §7 report |
