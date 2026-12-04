@@ -33,4 +33,5 @@ Not in M1: the operations and metadata-protocol documents (G2) are added in M5, 
 | T3 | Accepted: 92 Rust tests (59 translated cases), 9569 jsfmt vectors, stderr byte-identical to Node for an invalid config, BB `main` "exits 1" cases pass, licenses within the allow-list | `119e7cc` |
 | T4a | Accepted: 36 cases translated, evloop ordering tests, TLS texts identical to Node (54/54); RSA<2048 / P-521 keys recorded as design R4 | `081fca5` |
 | T4b | Accepted: 61 cases translated, 5× stable, P7 write queue (`netsock`) | `89d91fc` |
-| T5a | Accepted: 61 cases translated (84 fns), M1 flv rule tested, 16,551 flv/avc/aac and 489 fmp4 comparisons equal to Node | (this commit) |
+| T5a | Accepted: 61 cases translated (84 fns), M1 flv rule tested, 16,551 flv/avc/aac and 489 fmp4 comparisons equal to Node | `84673ae` |
+| T5b | Accepted: 102 cases translated; pipeline parity with Node 106 runs / 3,495 events equal. `media-parse.test.ts:44` expects `unsupported_video_codec` (M1 flv rule) instead of `malformed_tag` until M3 | (this commit) |

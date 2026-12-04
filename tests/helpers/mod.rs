@@ -1,12 +1,15 @@
 //! Shared test helpers (one module tree). Port of the Node helpers the tests need: `test/helpers/harness.ts`
 //! (`startStubHook` here, the rest in `harness`), `test/helpers/rtmp-client.ts` (`rtmp_client`), and the Node example hook
 //! server run as a subprocess (`hook_server`). T5a adds `media` (`test/helpers/media.ts`: `readFlv`, `ffmpegFlv`) and `node` (one
-//! `node` subprocess that runs the Node engine's built modules for the Rust-only comparison tests).
+//! `node` subprocess that runs the Node engine's built modules for the Rust-only comparison tests). T5b adds the pipeline
+//! recorder / `digest` / `feed` / ffprobe helpers to `media`, `moof` (`test/helpers/moof.ts`) and `codec_vectors` (`fixture`).
 #![allow(dead_code)]
 
+pub mod codec_vectors;
 pub mod harness;
 pub mod hook_server;
 pub mod media;
+pub mod moof;
 pub mod node;
 pub mod rtmp_client;
 

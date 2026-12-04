@@ -8,6 +8,8 @@ pub mod cutter;
 pub mod errors;
 pub mod flv;
 pub mod fmp4;
+pub mod pipeline;
+pub mod rendition;
 pub mod scheduler;
 pub mod timeline;
 
