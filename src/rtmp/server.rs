@@ -14,6 +14,8 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +43,14 @@ pub type SecureContext = Arc<rustls::ServerConfig>;
 /// `tls.createSecureContext({ cert, key })` for validated material (`tls::load_tls_material`).
 #[allow(deprecated)] // the ring provider has no post-quantum groups; TLS 1.2/1.3 with classical groups is what Node serves here
 pub fn create_secure_context(material: &TlsMaterial) -> Result<SecureContext, String> {
+    // OpenSSL reads `cert` as PEM only; `load_tls_material` also accepts a DER certificate (R2-01).
+    if CertificateDer::pem_slice_iter(&material.cert)
+        .filter_map(Result::ok)
+        .next()
+        .is_none()
+    {
+        return Err("error:0480006C:PEM routines::no start line".into());
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

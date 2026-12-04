@@ -216,3 +216,41 @@ fn a_port_in_use_has_the_stderr_of_node() {
         assert_eq!(stdout_msgs(&n), want, "{which}: Node stdout");
     }
 }
+
+/// Rust-only difference check (review finding R2-01): a DER certificate is accepted by `loadTlsMaterial` but rejected when the
+/// TLS context is built (OpenSSL reads PEM only), so the start fails like Node: `error: <openssl message>`, exit 1, after
+/// `engine starting` only (the HTTP server is created before the RTMP one, and neither listens yet).
+#[test]
+fn a_der_certificate_has_the_stderr_of_node() {
+    let (cert, key) = test_tls_files();
+    let der = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("main-start-{}-cert.der", std::process::id()));
+    let out = Command::new("openssl")
+        .args(["x509", "-in", &cert, "-outform", "DER", "-out"])
+        .arg(&der)
+        .output()
+        .expect("openssl CLI");
+    assert!(out.status.success());
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut c = startable();
+    c["http"]["tls"] = json!({ "certPath": der, "keyPath": key });
+    cases.push(("der-http", c));
+    let mut c = startable();
+    c["rtmps"] = json!({ "host": "127.0.0.1", "port": 0, "certPath": der, "keyPath": key });
+    cases.push(("der-rtmps", c));
+    for (name, c) in cases {
+        let cfg = Cfg::new(name, &c);
+        let (r, n) = (rust(&cfg), node(&cfg));
+        assert_eq!(n.status.code(), Some(1), "{name}: Node exits 1");
+        assert_eq!(r.status.code(), Some(1), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&n.stderr),
+            "error: error:0480006C:PEM routines::no start line\n",
+            "{name}: Node"
+        );
+        assert_eq!(r.stderr, n.stderr, "{name}: stderr bytes");
+        assert_eq!(stdout_msgs(&r), ["engine starting"], "{name}");
+        assert_eq!(stdout_msgs(&n), ["engine starting"], "{name}");
+    }
+    let _ = std::fs::remove_file(&der);
+}

@@ -1364,3 +1364,121 @@ async fn engine_config_reloads_total_starts_at_0_for_both_results_and_counts_eac
     })
     .await;
 }
+
+// ------------------------------------------------------------------ Rust-only cases
+
+/// A certificate and key made with the given `openssl req -newkey` arguments.
+fn make_pair_with(newkey: &[&str]) -> Pair {
+    let n = next_n();
+    let cert_path = dir().join(format!("{n}-cert.pem"));
+    let key_path = dir().join(format!("{n}-key.pem"));
+    let out = Command::new("openssl")
+        .args(["req", "-x509", "-newkey"])
+        .args(newkey)
+        .args(["-nodes", "-keyout", key_path.to_str().unwrap()])
+        .args(["-out", cert_path.to_str().unwrap(), "-days", "1"])
+        .args(["-subj", &format!("/CN=cert{n}")])
+        .args(["-addext", "subjectAltName=IP:127.0.0.1"])
+        .output()
+        .expect("openssl CLI");
+    assert!(
+        out.status.success(),
+        "openssl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cert_path = cert_path.to_str().unwrap().to_string();
+    Pair {
+        fingerprint: fingerprint_of_file(&cert_path),
+        cert_path,
+        key_path: key_path.to_str().unwrap().to_string(),
+    }
+}
+
+/// Rust-only (review finding R2-01, no Node test): a DER certificate passes `load_tls_material` (as in Node) but Node's
+/// `tls.createSecureContext` / `https.createServer` reject it ("no start line"), so the reload fails all-or-nothing with the
+/// "could not be loaded into a TLS context" text, keeping the old certificate and secrets.
+#[tokio::test]
+async fn r2_01_a_der_certificate_fails_the_reload_with_could_not_be_loaded_into_a_tls_context() {
+    run(TIMEOUT, async {
+        for block in ["http.tls", "rtmps"] {
+            let f = start(StartOpts::default()).await;
+            let p = &pairs().0;
+            let (new, name) = if block == "rtmps" {
+                (&p.rtmps_b, "rtmps-b")
+            } else {
+                (&p.http_b, "http-b")
+            };
+            let der = dir().join(format!("{}-{name}-cert.der", next_n()));
+            let out = Command::new("openssl")
+                .args(["x509", "-in", &new.cert_path, "-outform", "DER", "-out"])
+                .arg(&der)
+                .output()
+                .expect("openssl CLI");
+            assert!(out.status.success());
+            let der = der.to_str().unwrap().to_string();
+            let error = expect_failure(
+                &f,
+                || {
+                    f.write(|c| {
+                        with_new_secrets(c);
+                        if block == "rtmps" {
+                            c["rtmps"]["certPath"] = json!(der);
+                            c["rtmps"]["keyPath"] = json!(new.key_path);
+                        } else {
+                            c["http"]["tls"] = json!({ "certPath": der, "keyPath": new.key_path });
+                        }
+                    })
+                },
+                &format!("{block}: certificate and key could not be loaded into a TLS context"),
+            )
+            .await;
+            assert!(error.starts_with(&format!("{block}: ")), "{error}");
+            f.finish().await;
+        }
+    })
+    .await;
+}
+
+/// Rust-only (approved deviation M2-N1): rustls cannot use RSA keys below 2048 bits or EC P-521 keys, so a reload to such a
+/// key fails all-or-nothing with "keyPath <p> is not a valid private key", keeping the old certificate and secrets.
+#[tokio::test]
+async fn m2_n1_an_unusable_key_p521_or_rsa_1024_fails_the_reload_as_not_a_valid_private_key() {
+    run(TIMEOUT, async {
+        let cases: [(&str, &[&str]); 2] = [
+            ("p521", &["ec", "-pkeyopt", "ec_paramgen_curve:secp521r1"]),
+            ("rsa1024", &["rsa:1024"]),
+        ];
+        for (kind, newkey) in cases {
+            let bad = make_pair_with(newkey);
+            for block in ["http.tls", "rtmps"] {
+                let f = start(StartOpts::default()).await;
+                let error = expect_failure(
+                    &f,
+                    || {
+                        f.write(|c| {
+                            with_new_secrets(c);
+                            if block == "rtmps" {
+                                c["rtmps"]["certPath"] = json!(bad.cert_path);
+                                c["rtmps"]["keyPath"] = json!(bad.key_path);
+                            } else {
+                                c["http"]["tls"] =
+                                    json!({ "certPath": bad.cert_path, "keyPath": bad.key_path });
+                            }
+                        })
+                    },
+                    &format!(
+                        "{block}: keyPath {} is not a valid private key",
+                        bad.key_path
+                    ),
+                )
+                .await;
+                assert!(
+                    error.starts_with(&format!("{block}: ")),
+                    "{kind} {block}: {error}"
+                );
+                f.finish().await;
+            }
+        }
+    })
+    .await;
+}
