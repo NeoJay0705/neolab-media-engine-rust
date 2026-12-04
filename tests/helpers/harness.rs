@@ -22,6 +22,8 @@ use neolab_media_engine::rtmp::server::{
 };
 use neolab_media_engine::rtmp::sink::SinkError;
 use neolab_media_engine::tls::{TlsPaths, load_tls_material};
+use neolab_media_engine::transcode::capacity::TranscodeCapacity;
+use neolab_media_engine::transcode::create_transcode_capacity;
 use serde_json::{Map, Value, json};
 
 pub const STREAM_KEY: &str = "KEY-very-secret-8f3a";
@@ -274,6 +276,8 @@ pub struct Engine {
     pub config: Rc<Config>,
     pub lines: Rc<RefCell<Vec<String>>>,
     pub sinks: Rc<RefCell<Vec<Rc<RecordedSink>>>>,
+    /// The capacity given to the server (`EngineOptions::with_capacity`).
+    pub capacity: Option<Rc<TranscodeCapacity>>,
 }
 
 impl Engine {
@@ -331,6 +335,8 @@ pub struct EngineOptions {
     pub ready_on_first_video: bool,
     pub sink_factory: Option<SinkFactory>,
     pub observer: Option<Rc<dyn LifecycleObserver>>,
+    /// Gives the server `create_transcode_capacity(&config.transcode)` (`createTranscodeRuntime(config.transcode).capacity`).
+    pub with_capacity: bool,
 }
 
 impl EngineOptions {
@@ -421,6 +427,10 @@ pub async fn start_engine(opts: EngineOptions) -> Engine {
             .unwrap_or_else(|e| panic!("{e}")),
         );
     }
+    let capacity = opts
+        .with_capacity
+        .then(|| create_transcode_capacity(&config.transcode));
+    so.transcode_capacity = capacity.clone();
     so.on_ingest_bytes = opts.on_ingest_bytes;
     so.on_tcp_rejected = opts.on_tcp_rejected;
     so.on_admission = opts.on_admission;
@@ -436,6 +446,7 @@ pub async fn start_engine(opts: EngineOptions) -> Engine {
         config,
         lines,
         sinks,
+        capacity,
     }
 }
 

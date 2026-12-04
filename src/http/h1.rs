@@ -35,7 +35,18 @@
 //! no response pending (a fresh connection is not idle: `closeIdleConnections` leaves it open, as Node does).
 //!
 //! Not reproduced: requests of one connection are handled strictly in order (Node parses ahead while a response is
-//! pending); a request body is read after the response was written (the handler never reads it).
+//! pending).
+//!
+//! Request bodies: a handler that does not read the body leaves it to the server, which skips it after the response
+//! (`ReqBody::read_all` collects it for the handlers that do).
+//!
+//! Streaming responses (`ResponseHandle::write_head` / `write` / `end`, used by the metadata subscription; design P7):
+//! `write` returns `writableLength < 65536` and sets the need-drain flag when it does not; `writableLength` counts the
+//! bytes of every write (head and chunk framing included) from the `write` call until the whole write request of the
+//! socket they went out in is written (as Node's `Writable`: a request is accounted when it completes, not byte by
+//! byte); writes of one callback go out as one `writev` (the cork), and writes made while a request is in flight wait and
+//! then go out as one request; `drain` follows (microtask) when the length is back to 0 after a `write` returned false.
+//! Measured on Node 22.23 and compared by `tests/http_node.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,6 +60,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::evloop;
+use crate::netsock::DEFAULT_HIGH_WATER_MARK;
 
 pub const KEEP_ALIVE_TIMEOUT_MS: u64 = 5000;
 /// Node arms the socket with `keepAliveTimeout + 1000`.
@@ -151,7 +163,123 @@ pub struct Request {
     pub method: String,
     pub url: String,
     pub version: (u8, u8),
+    /// `req.socket.remoteAddress` (empty when the connection was served without a peer address).
+    pub remote_address: String,
+    /// The request body, for a handler that reads it.
+    pub body: ReqBody,
     headers: Vec<(String, String)>,
+}
+
+/// Why `ReqBody::read_all` did not deliver the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    /// More than `limit` bytes arrived (the rest is discarded, as `req.resume()` does).
+    TooLarge,
+    /// The connection ended or the body was malformed before the body was complete.
+    Aborted,
+}
+
+type BodyCb = Box<dyn FnOnce(Result<Vec<u8>, BodyError>)>;
+
+struct BodyWant {
+    limit: usize,
+    cb: Option<BodyCb>,
+    acc: Vec<u8>,
+}
+
+struct BodyShared {
+    /// The request has a body (`Content-Length` > 0 or `Transfer-Encoding`).
+    has_body: bool,
+    want: RefCell<Option<BodyWant>>,
+    wake: Notify,
+}
+
+/// The body of a request. A handler that never reads it leaves it to the server, which skips it after the response.
+#[derive(Clone)]
+pub struct ReqBody(Rc<BodyShared>);
+
+impl std::fmt::Debug for ReqBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReqBody")
+    }
+}
+
+impl ReqBody {
+    fn new(has_body: bool) -> ReqBody {
+        ReqBody(Rc::new(BodyShared {
+            has_body,
+            want: RefCell::new(None),
+            wake: Notify::new(),
+        }))
+    }
+
+    /// Collects the whole body (`on("data")` + `on("end")`). `cb` runs as a top-level callback with the bytes, with
+    /// `TooLarge` as soon as the total exceeds `limit`, or with `Aborted`. A request without a body ends in a
+    /// microtask. Call it from the handler, once.
+    pub fn read_all(&self, limit: usize, cb: impl FnOnce(Result<Vec<u8>, BodyError>) + 'static) {
+        if !self.0.has_body {
+            evloop::queue_microtask(move || cb(Ok(Vec::new())));
+            return;
+        }
+        *self.0.want.borrow_mut() = Some(BodyWant {
+            limit,
+            cb: Some(Box::new(cb)),
+            acc: Vec::new(),
+        });
+        self.0.wake.notify_one();
+    }
+
+    fn wanted(&self) -> bool {
+        self.0.want.borrow().is_some()
+    }
+
+    fn deliver(&self, data: &[u8]) {
+        let cb = {
+            let mut w = self.0.want.borrow_mut();
+            let Some(w) = w.as_mut() else {
+                return;
+            };
+            if w.cb.is_none() {
+                return; // reported already: the rest is discarded
+            }
+            w.acc.extend_from_slice(data);
+            if w.acc.len() > w.limit {
+                w.acc = Vec::new();
+                w.cb.take().map(|cb| (cb, Err(BodyError::TooLarge)))
+            } else {
+                None
+            }
+        };
+        if let Some((cb, r)) = cb {
+            evloop::run_callback(move || cb(r));
+        }
+    }
+
+    fn finish(&self) {
+        let cb = {
+            let mut w = self.0.want.borrow_mut();
+            let Some(w) = w.as_mut() else {
+                return;
+            };
+            let acc = std::mem::take(&mut w.acc);
+            w.cb.take().map(|cb| (cb, Ok(acc)))
+        };
+        if let Some((cb, r)) = cb {
+            evloop::run_callback(move || cb(r));
+        }
+    }
+
+    fn abort(&self) {
+        let cb = {
+            let mut w = self.0.want.borrow_mut();
+            w.as_mut()
+                .and_then(|w| w.cb.take())
+                .map(|cb| (cb, Err(BodyError::Aborted)))
+        };
+        if let Some((cb, r)) = cb {
+            evloop::run_callback(move || cb(r));
+        }
+    }
 }
 
 impl Request {
@@ -194,15 +322,64 @@ struct ResInner {
     close_cbs: RefCell<Vec<Box<dyn FnOnce()>>>,
     destroy: Cell<bool>,
     destroy_notify: Notify,
+    /// The connection stays open after this response (a `Connection: close` header of the handler clears it).
+    keep_alive: Cell<bool>,
+    keep_alive_ms: u64,
+    /// The request was HTTP/1.1 (a streaming response without `Content-Length` is chunked).
+    http11: bool,
+    streaming: Cell<bool>,
+    stream_wake: Notify,
+    st: RefCell<Stream>,
 }
 
-/// `ServerResponse` for the handler: `send` is `writeHead` + `end` in one call.
+/// Write state of a streaming response (see the module documentation).
+#[derive(Default)]
+struct Stream {
+    head: Option<Outgoing>,
+    chunked: bool,
+    /// `res.writableLength`.
+    wlen: usize,
+    pending: Vec<Bytes>,
+    pending_len: usize,
+    /// A write request is on its way to the socket (its bytes count in `wlen` until it is written).
+    inflight: bool,
+    /// `res.end()` was called.
+    ended: bool,
+    /// `res[kNeedDrain]`.
+    need_drain: bool,
+    drain_cbs: Vec<Rc<dyn Fn()>>,
+}
+
+/// `RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i` over the handler's `Connection` header.
+fn connection_close(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .any(|(_, v)| {
+            let l = v.to_ascii_lowercase();
+            let b = l.as_bytes();
+            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+            (0..b.len().saturating_sub(4)).any(|i| {
+                &b[i..i + 5] == b"close"
+                    && (i == 0 || !word(b[i - 1]))
+                    && (i + 5 == b.len() || !word(b[i + 5]))
+            })
+        })
+}
+
+/// `ServerResponse` for the handler: `send` is `writeHead` + `end` in one call; `write_head` + `write` + `end` stream.
 #[derive(Clone)]
 pub struct ResponseHandle(Rc<ResInner>);
 
 impl ResponseHandle {
-    fn new() -> ResponseHandle {
+    fn new(keep_alive: bool, keep_alive_ms: u64, http11: bool) -> ResponseHandle {
         ResponseHandle(Rc::new(ResInner {
+            keep_alive: Cell::new(keep_alive),
+            keep_alive_ms,
+            http11,
+            streaming: Cell::new(false),
+            stream_wake: Notify::new(),
+            st: RefCell::new(Stream::default()),
             status: Cell::new(200),
             headers_sent: Cell::new(false),
             outgoing: RefCell::new(None),
@@ -231,10 +408,191 @@ impl ResponseHandle {
         if self.0.headers_sent.get() {
             return;
         }
+        if connection_close(&o.headers) {
+            self.0.keep_alive.set(false);
+        }
         self.0.status.set(o.status);
         self.0.headers_sent.set(true);
+        // `res.end(body)`: `writableEnded` is true from here on
+        self.0.st.borrow_mut().ended = true;
         *self.0.outgoing.borrow_mut() = Some(o);
         self.0.sent.notify_one();
+    }
+
+    /// `res.writeHead(status, headers)` of a streaming response: nothing is sent until the first `write` or `end`.
+    /// The body is chunked (HTTP/1.1; otherwise the connection closes at the end).
+    pub fn write_head(&self, status: u16, headers: Vec<(String, String)>) {
+        if self.0.headers_sent.get() {
+            return;
+        }
+        if connection_close(&headers) {
+            self.0.keep_alive.set(false);
+        }
+        let chunked = self.0.http11
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        if !chunked {
+            self.0.keep_alive.set(false);
+        }
+        self.0.status.set(status);
+        self.0.headers_sent.set(true);
+        self.0.streaming.set(true);
+        let mut st = self.0.st.borrow_mut();
+        st.chunked = chunked;
+        st.head = Some(Outgoing {
+            status,
+            headers,
+            body: Vec::new(),
+            chunked_empty: chunked,
+        });
+    }
+
+    fn queue_parts(&self, st: &mut Stream, mut parts: Vec<Bytes>) {
+        if let Some(h) = st.head.take() {
+            parts.insert(
+                0,
+                Bytes::from(serialize_head(
+                    &h,
+                    self.0.keep_alive.get(),
+                    self.0.keep_alive_ms,
+                )),
+            );
+        }
+        let total: usize = parts.iter().map(Bytes::len).sum();
+        st.wlen += total;
+        st.pending_len += total;
+        st.pending.extend(parts);
+    }
+
+    /// `res.write(data)`: queues the chunk (the head goes out with the first one). Returns false when
+    /// `writableLength` has reached the high-water mark (wait for `drain`), and when the response cannot be written.
+    pub fn write(&self, data: Bytes) -> bool {
+        if !self.0.streaming.get() || self.destroyed() {
+            return false;
+        }
+        let ret = {
+            let mut st = self.0.st.borrow_mut();
+            if st.ended {
+                return false;
+            }
+            if data.is_empty() && st.head.is_none() {
+                return true;
+            }
+            let parts = if data.is_empty() {
+                Vec::new()
+            } else if st.chunked {
+                vec![
+                    Bytes::from(format!("{:x}\r\n", data.len())),
+                    data,
+                    Bytes::from_static(b"\r\n"),
+                ]
+            } else {
+                vec![data]
+            };
+            self.queue_parts(&mut st, parts);
+            let ret = st.wlen < DEFAULT_HIGH_WATER_MARK;
+            if !ret {
+                st.need_drain = true;
+            }
+            ret
+        };
+        self.0.stream_wake.notify_one();
+        ret
+    }
+
+    /// `res.end()` of a streaming response: the head when nothing was written, the terminating chunk.
+    pub fn end(&self) {
+        if !self.0.streaming.get() || self.destroyed() {
+            return;
+        }
+        {
+            let mut st = self.0.st.borrow_mut();
+            if st.ended {
+                return;
+            }
+            let parts = if st.chunked {
+                vec![Bytes::from_static(b"0\r\n\r\n")]
+            } else {
+                Vec::new()
+            };
+            self.queue_parts(&mut st, parts);
+            st.ended = true;
+        }
+        self.0.stream_wake.notify_one();
+    }
+
+    /// Moves the buffered bytes to a write request unless one is in flight.
+    fn take_batch(&self) -> Option<(Vec<Bytes>, usize)> {
+        let mut st = self.0.st.borrow_mut();
+        if st.inflight || st.pending.is_empty() {
+            return None;
+        }
+        st.inflight = true;
+        let total = std::mem::take(&mut st.pending_len);
+        Some((std::mem::take(&mut st.pending), total))
+    }
+
+    /// The write request of `total` bytes is written.
+    fn batch_done(&self, total: usize) {
+        let drain = {
+            let mut st = self.0.st.borrow_mut();
+            st.inflight = false;
+            st.wlen -= total;
+            st.wlen == 0 && st.need_drain && !st.ended
+        };
+        if drain {
+            let me = self.clone();
+            evloop::queue_microtask(move || me.emit_drain());
+        }
+    }
+
+    fn emit_drain(&self) {
+        let cbs = {
+            let mut st = self.0.st.borrow_mut();
+            if self.destroyed() || st.ended || st.wlen != 0 || !st.need_drain {
+                return;
+            }
+            st.need_drain = false;
+            st.drain_cbs.clone()
+        };
+        for f in cbs {
+            f();
+        }
+    }
+
+    /// `end()` was called and everything was written.
+    fn stream_done(&self) -> bool {
+        let st = self.0.st.borrow();
+        st.ended && !st.inflight && st.pending.is_empty()
+    }
+
+    /// `res.writableLength` (0 once the response is destroyed).
+    pub fn writable_length(&self) -> usize {
+        if self.destroyed() {
+            return 0;
+        }
+        self.0.st.borrow().wlen
+    }
+
+    /// `res.writableNeedDrain`.
+    pub fn writable_need_drain(&self) -> bool {
+        !self.destroyed() && !self.0.st.borrow().ended && self.0.st.borrow().need_drain
+    }
+
+    /// `res.writableEnded`.
+    pub fn writable_ended(&self) -> bool {
+        self.0.st.borrow().ended
+    }
+
+    /// `res.destroyed`.
+    pub fn destroyed(&self) -> bool {
+        self.0.destroy.get() || self.0.closed.get()
+    }
+
+    /// `res.on("drain", f)`.
+    pub fn on_drain(&self, f: impl Fn() + 'static) {
+        self.0.st.borrow_mut().drain_cbs.push(Rc::new(f));
     }
 
     /// `res.headersSent`.
@@ -268,6 +626,12 @@ impl ResponseHandle {
     /// `res.destroy()`: closes the connection.
     pub fn destroy(&self) {
         self.0.destroy.set(true);
+        {
+            let mut st = self.0.st.borrow_mut();
+            st.pending.clear();
+            st.pending_len = 0;
+            st.wlen = 0;
+        }
         self.0.destroy_notify.notify_one();
     }
 
@@ -643,6 +1007,8 @@ fn parse_head(buf: &[u8]) -> Result<Option<(Head, usize)>, HeadError> {
                 method,
                 url,
                 version,
+                remote_address: String::new(),
+                body: ReqBody::new(body != BodyKind::None),
                 headers,
             },
             body,
@@ -680,7 +1046,7 @@ enum ChunkState {
 
 impl ChunkSkipper {
     /// Consumes bytes of `buf`; returns how many were used and whether the body is complete.
-    fn feed(&mut self, buf: &[u8]) -> Result<(usize, bool), ()> {
+    fn feed(&mut self, buf: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<(usize, bool), ()> {
         let mut i = 0;
         while i < buf.len() {
             let c = buf[i];
@@ -725,6 +1091,9 @@ impl ChunkSkipper {
                 }
                 ChunkState::Data => {
                     let take = ((buf.len() - i) as u64).min(self.size) as usize;
+                    if let Some(o) = out.as_deref_mut() {
+                        o.extend_from_slice(&buf[i..i + take]);
+                    }
                     i += take;
                     self.size -= take as u64;
                     if self.size == 0 {
@@ -794,6 +1163,7 @@ struct Conn {
     head_done: Cell<bool>,
     kill: Notify,
     expire: Notify,
+    remote: String,
 }
 
 /// The listener-independent part of an HTTP server: the connection registry and the per-connection state machine.
@@ -887,6 +1257,14 @@ impl H1Server {
     where
         S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
+        self.serve_from(io, String::new());
+    }
+
+    /// As `serve`, with the peer address (`req.socket.remoteAddress`).
+    pub fn serve_from<S>(self: &Rc<Self>, io: S, remote: String)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + 'static,
+    {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let conn = Rc::new(Conn {
@@ -895,6 +1273,7 @@ impl H1Server {
             head_done: Cell::new(false),
             kill: Notify::new(),
             expire: Notify::new(),
+            remote,
         });
         self.conns.borrow_mut().insert(id, Rc::clone(&conn));
         let srv = Rc::clone(self);
@@ -1100,17 +1479,31 @@ where
             }
         }
         // ---------------------------------------------------------------- handler
-        let res = ResponseHandle::new();
+        let res = ResponseHandle::new(keep_alive, keep_alive_ms, req.version == (1, 1));
+        let body = req.body.clone();
+        let mut prog = match head.body {
+            BodyKind::None => Prog::Done,
+            BodyKind::Length(n) => Prog::Length(n),
+            BodyKind::Chunked => Prog::Chunked(ChunkSkipper::default()),
+            BodyKind::UntilEof => Prog::UntilEof,
+        };
         match builtin {
             Some(o) => res.send_inner(o),
             None => {
                 let h = Rc::clone(&srv.handler);
-                let (rq, rs) = (req, res.clone());
+                let mut rq = req;
+                rq.remote_address = conn.remote.clone();
+                let rs = res.clone();
                 evloop::run_callback(move || h(rq, rs));
             }
         }
         loop {
-            if res.0.outgoing.borrow().is_some() || res.0.destroy.get() {
+            if body.wanted() && feed_body(&mut prog, &mut buf, &body).is_err() {
+                body.abort();
+                res.fire_close();
+                return End::Destroy;
+            }
+            if res.0.outgoing.borrow().is_some() || res.0.streaming.get() || res.0.destroy.get() {
                 break;
             }
             // Node parses pipelined data while the response is pending (a held request): an error there finds a response
@@ -1128,86 +1521,85 @@ where
             tokio::select! {
                 biased;
                 _ = res.0.sent.notified() => {}
+                _ = body.0.wake.notified() => {}
+                _ = res.0.stream_wake.notified() => {}
                 _ = res.0.destroy_notify.notified() => {}
-                _ = conn.kill.notified() => { res.fire_close(); return End::Destroy; }
+                _ = conn.kill.notified() => { body.abort(); res.fire_close(); return End::Destroy; }
                 r = io.read(&mut tmp), if can_read => match r {
-                    Ok(0) | Err(_) => { res.fire_close(); return End::Destroy; }
+                    Ok(0) | Err(_) => { body.abort(); res.fire_close(); return End::Destroy; }
                     Ok(k) => buf.extend_from_slice(&tmp[..k]),
                 },
             }
         }
         if res.0.destroy.get() {
+            body.abort();
             res.fire_close();
             return End::Destroy;
         }
-        // ---------------------------------------------------------------- write the response
-        let out = res
-            .0
-            .outgoing
-            .borrow_mut()
-            .take()
-            .expect("response was sent");
-        let body_kind = head.body;
-        let mut parts: Vec<Bytes> =
-            vec![Bytes::from(serialize_head(&out, keep_alive, keep_alive_ms))];
-        if out.chunked_empty {
-            parts.push(Bytes::from_static(b"0\r\n\r\n"));
-        } else if !is_head {
-            parts.extend(out.body.iter().cloned());
-        }
-        let w = or_end_res(io, &parts, conn, &res).await;
-        match w {
-            Some(Ok(())) => {}
-            _ => return End::Destroy,
-        }
-        res.fire_finish();
-        res.fire_close();
-        if !keep_alive || body_kind == BodyKind::UntilEof {
-            return End::Linger;
+        // A `Connection: close` header of the handler ends the connection after the response.
+        keep_alive = keep_alive && res.0.keep_alive.get();
+        if res.0.streaming.get() {
+            if let Err(end) = stream_phase(io, conn, &res, &mut buf, &mut tmp).await {
+                body.abort();
+                return end;
+            }
+            res.fire_finish();
+            res.fire_close();
+            if !keep_alive || matches!(prog, Prog::UntilEof) {
+                return End::Linger;
+            }
+        } else {
+            // ---------------------------------------------------------------- write the response
+            let out = res
+                .0
+                .outgoing
+                .borrow_mut()
+                .take()
+                .expect("response was sent");
+            let mut parts: Vec<Bytes> =
+                vec![Bytes::from(serialize_head(&out, keep_alive, keep_alive_ms))];
+            if out.chunked_empty {
+                parts.push(Bytes::from_static(b"0\r\n\r\n"));
+            } else if !is_head {
+                parts.extend(out.body.iter().cloned());
+            }
+            let w = or_end_res(io, &parts, conn, &res).await;
+            match w {
+                Some(Ok(())) => {}
+                _ => {
+                    body.abort();
+                    return End::Destroy;
+                }
+            }
+            res.fire_finish();
+            res.fire_close();
+            if !keep_alive || matches!(prog, Prog::UntilEof) {
+                return End::Linger;
+            }
         }
         // ---------------------------------------------------------------- the rest of the request body
         ka_armed = Some(Instant::now() + Duration::from_millis(idle_ms));
         conn.idle.set(false);
-        match body_kind {
-            BodyKind::None => {}
-            BodyKind::Length(mut left) => {
-                while left > 0 {
-                    if buf.is_empty() {
-                        match read_more(io, conn, &mut buf, &mut tmp, &mut ka_armed, idle_ms, srv)
-                            .await
-                        {
-                            Ok(()) => {}
-                            Err(()) => return End::Destroy,
-                        }
-                    }
-                    let take = (buf.len() as u64).min(left) as usize;
-                    buf.drain(..take);
-                    left -= take as u64;
-                }
+        loop {
+            if let Prog::Done = prog {
+                break;
             }
-            BodyKind::Chunked => {
-                let mut sk = ChunkSkipper::default();
-                loop {
-                    if buf.is_empty() {
-                        match read_more(io, conn, &mut buf, &mut tmp, &mut ka_armed, idle_ms, srv)
-                            .await
-                        {
-                            Ok(()) => {}
-                            Err(()) => return End::Destroy,
-                        }
-                    }
-                    match sk.feed(&buf) {
-                        Err(()) => return End::Destroy,
-                        Ok((used, done)) => {
-                            buf.drain(..used);
-                            if done {
-                                break;
-                            }
-                        }
-                    }
-                }
+            if buf.is_empty()
+                && read_more(io, conn, &mut buf, &mut tmp, &mut ka_armed, idle_ms, srv)
+                    .await
+                    .is_err()
+            {
+                body.abort();
+                return End::Destroy;
             }
-            BodyKind::UntilEof => return End::Destroy,
+            if matches!(prog, Prog::UntilEof) {
+                body.abort();
+                return End::Destroy;
+            }
+            if feed_body(&mut prog, &mut buf, &body).is_err() {
+                body.abort();
+                return End::Destroy;
+            }
         }
         served = true;
         conn.head_done.set(false);
@@ -1217,6 +1609,51 @@ where
             None
         });
     }
+}
+
+/// Progress of the request body on the wire.
+enum Prog {
+    Done,
+    Length(u64),
+    Chunked(ChunkSkipper),
+    UntilEof,
+}
+
+/// Moves what `buf` holds of the body to the reader (when there is one). `Err`: malformed.
+fn feed_body(prog: &mut Prog, buf: &mut Vec<u8>, body: &ReqBody) -> Result<(), ()> {
+    match prog {
+        Prog::Done => {}
+        Prog::Length(left) => {
+            let take = (buf.len() as u64).min(*left) as usize;
+            if take > 0 {
+                body.deliver(&buf[..take]);
+                buf.drain(..take);
+                *left -= take as u64;
+            }
+            if *left == 0 {
+                *prog = Prog::Done;
+                body.finish();
+            }
+        }
+        Prog::Chunked(sk) => {
+            if !buf.is_empty() {
+                let mut out = Vec::new();
+                let r = sk.feed(buf, Some(&mut out));
+                let (used, done) = r?;
+                body.deliver(&out);
+                buf.drain(..used);
+                if done {
+                    *prog = Prog::Done;
+                    body.finish();
+                }
+            }
+        }
+        Prog::UntilEof => {
+            body.deliver(buf);
+            buf.clear();
+        }
+    }
+    Ok(())
 }
 
 /// Reads more bytes while skipping a request body (keep-alive idle timeout and the timeout check apply).
@@ -1261,6 +1698,51 @@ async fn or_end_res<S: AsyncWrite + Unpin>(
         biased;
         _ = conn.kill.notified() => { res.fire_close(); None }
         r = write_all_vectored(io, parts) => Some(r),
+    }
+}
+
+/// Writes a streaming response until it is ended and written. `Err`: the connection ended (the response is closed).
+async fn stream_phase<S>(
+    io: &mut S,
+    conn: &Rc<Conn>,
+    res: &ResponseHandle,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+) -> Result<(), End>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        if let Some((parts, total)) = res.take_batch() {
+            let w = tokio::select! {
+                biased;
+                _ = conn.kill.notified() => None,
+                _ = res.0.destroy_notify.notified() => None,
+                r = write_all_vectored(io, &parts) => Some(r),
+            };
+            match w {
+                Some(Ok(())) => res.batch_done(total),
+                _ => {
+                    res.fire_close();
+                    return Err(End::Destroy);
+                }
+            }
+            continue;
+        }
+        if res.stream_done() {
+            return Ok(());
+        }
+        let can_read = buf.len() < MAX_READ_AHEAD;
+        tokio::select! {
+            biased;
+            _ = res.0.stream_wake.notified() => {}
+            _ = res.0.destroy_notify.notified() => { res.fire_close(); return Err(End::Destroy); }
+            _ = conn.kill.notified() => { res.fire_close(); return Err(End::Destroy); }
+            r = io.read(tmp), if can_read => match r {
+                Ok(0) | Err(_) => { res.fire_close(); return Err(End::Destroy); }
+                Ok(k) => buf.extend_from_slice(&tmp[..k]),
+            },
+        }
     }
 }
 

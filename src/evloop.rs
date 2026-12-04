@@ -237,6 +237,11 @@ pub fn refresh_timeout(id: TimerId) -> bool {
     found
 }
 
+/// Number of pending timers (armed, not cleared, not fired): `vi.getTimerCount()` of the Node tests.
+pub fn active_timer_count() -> usize {
+    with(|s| s.queue.len())
+}
+
 /// `queueMicrotask(cb)`.
 pub fn queue_microtask(cb: impl FnOnce() + 'static) {
     ensure_driver();

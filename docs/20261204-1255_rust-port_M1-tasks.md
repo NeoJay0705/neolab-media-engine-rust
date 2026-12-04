@@ -5,7 +5,7 @@ Status: CONFIRMED by the user on 2026-12-04.
 Design: `docs/20261204-1255_rust-port_design.md`. Traceability: `docs/20261204-1255_rust-port_traceability.md`.
 Order is a strict chain: a task starts only after the previous one passed acceptance. "Node repo" = the Node engine repository, branch `rust-port-harness` from `v0.1.0` (test tooling only, nothing under `src/` changes). Each task is one commit in its repository after the pre-commit security check; nothing is pushed.
 
-Standing acceptance for every Rust task (T3–T9; T4 and T5 are split into a and b): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` clean, including all tests of earlier tasks. RT files keep the Node case names; the task report lists each translated case with its Node line.
+Standing acceptance for every Rust task (T3–T9; T4, T5 and T7 are split into a and b): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` clean, including all tests of earlier tasks. RT files keep the Node case names; the task report lists each translated case with its Node line.
 
 | # | Repo | Task | Acceptance (evidence checked by the main agent) |
 |---|---|---|---|
@@ -17,7 +17,8 @@ Standing acceptance for every Rust task (T3–T9; T4 and T5 are split into a and
 | T5a | Rust | `media` errors, bits, aac, avc, flv (M1 subset), fmp4, timeline, scheduler, cutter. M1 flv rule: an enhanced video header or legacy codec id 12 → `unsupported_video_codec`; an enhanced audio header → `unsupported_audio_codec` (both end as `protocol_error`) | RT timeline, scheduler, cutter; RO flv M1 rule; flv/avc/aac parse results and fmp4 boxes equal to the Node modules on the H.264 fixtures, FFmpeg files and seeded mutations |
 | T5b | Rust | `media` rendition, pipeline. Test helpers: pipeline recorder, codec vectors | RT codec-config (M1 cases), media-aac, media-parse, media-pipeline (except lines 326-341, T6), media-timeline-pipeline, media-timing; pipeline event lists (all payload bytes) equal to the Node pipeline for the same tag sequences |
 | T6 | Rust | `hls` (store, playlist, waiters), `http` (server, bearer, close). Test helpers: HLS fixture with Producer and fake clock, rendition rig replay | RT hls-http, store-observer, renditions-http, bearer, media-pipeline lines 326-341 |
-| T7 | Rust | `events`, `control`, `metadata` (with the P7 write queue for responses), `metrics`, `main` wiring (drain, shutdown, signals, SIGHUP ignored). Test helpers: metadata subscriber, Prometheus parser, full in-process stack | RT events, metadata-filter, metadata-hub, metadata-slow, metadata-v2, p5-output, metrics-registry (minus NA case), transcode-capacity (M1 cases); RO SIGHUP; BB the 9 M1 files and the 2 `recording-process` cases with `ENGINE_BIN` = Rust release binary (same commands as T1) |
+| T7a | Rust | `events`, `control`, `metadata` (with the P7 write queue for responses), `metrics`. Test helpers: metadata subscriber, Prometheus parser, playlist builder through H5 | RT events, metadata-filter, metadata-hub, metadata-slow, metadata-v2, p5-output, metrics-registry (minus NA case), transcode-capacity (M1 cases); metrics exposition, metadata messages and control responses equal to the Node modules for the same inputs |
+| T7b | Rust | `main` wiring (drain, shutdown, signals, SIGHUP ignored) | RO SIGHUP; BB the 9 M1 files and the 2 `recording-process` cases with `ENGINE_BIN` = Rust release binary (same commands as T1) |
 | T8 | both | Differential run Node vs Rust (design §6.3) | No difference beyond the §6.3 normalization in every scenario |
 | T9 | Rust | Review by review-agent-neon (implementation vs requirements and design), fixes | Findings resolved or decided; T3–T8 acceptance re-run after fixes |
 | T10 | both | M1 comparison measurement (design §6.4) | Both engines measured in one session with the same `--steps`; results contain per-step CPU utilization, RSS, lateness p50/p99 and capacity with step size; the main agent writes `docs/<date>_rust-port_M1-comparison_report.md`; user go/no-go |
@@ -35,4 +36,5 @@ Not in M1: the operations and metadata-protocol documents (G2) are added in M5, 
 | T4b | Accepted: 61 cases translated, 5× stable, P7 write queue (`netsock`) | `89d91fc` |
 | T5a | Accepted: 61 cases translated (84 fns), M1 flv rule tested, 16,551 flv/avc/aac and 489 fmp4 comparisons equal to Node | `84673ae` |
 | T5b | Accepted: 102 cases translated; pipeline parity with Node 106 runs / 3,495 events equal. `media-parse.test.ts:44` expects `unsupported_video_codec` (M1 flv rule) instead of `malformed_tag` until M3 | `0914944` |
-| T6 | Accepted: 61 cases translated, 5× stable; hls store/playlist parity 850,938 comparisons and HTTP parity 291 raw requests equal to Node; own HTTP/1.1 server (design R5) | (this commit) |
+| T6 | Accepted: 61 cases translated, 5× stable; hls store/playlist parity 850,938 comparisons and HTTP parity 291 raw requests equal to Node; own HTTP/1.1 server (design R5) | `e93fd6d` |
+| T7a | Accepted: 65 cases translated (68 fns), 5× stable; metrics 2,016 lines, metadata 1,349 comparisons, control 87 requests equal to Node | (this commit) |

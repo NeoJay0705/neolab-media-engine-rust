@@ -4,6 +4,8 @@
 
 pub mod admission;
 pub mod config;
+pub mod control;
+pub mod events;
 pub mod evloop;
 pub mod hls;
 pub mod http;
@@ -11,6 +13,8 @@ pub mod identity;
 pub mod jsfmt;
 pub mod log;
 pub mod media;
+pub mod metadata;
+pub mod metrics;
 pub mod netsock;
 pub mod nodeerr;
 pub mod reload;

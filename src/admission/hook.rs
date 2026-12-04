@@ -110,9 +110,9 @@ fn deny(detail: HookDenyDetail) -> HookResult {
     HookResult::Denied { detail }
 }
 
-type HookClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(crate) type HookClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-fn client() -> HookClient {
+pub(crate) fn client() -> HookClient {
     thread_local! {
         static CLIENT: OnceCell<HookClient> = const { OnceCell::new() };
     }
@@ -154,7 +154,7 @@ fn request_body(req: &HookRequest) -> String {
 
 /// The `Authorization` value `fetch` would build: a ByteString (every char <= 0xFF, latin1 bytes) with leading and trailing
 /// HTTP whitespace removed; `None` where `fetch` throws (a char above 0xFF, a control character).
-fn authorization_value(secret: &str) -> Option<HeaderValue> {
+pub(crate) fn authorization_value(secret: &str) -> Option<HeaderValue> {
     let value = format!("Bearer {secret}");
     if value.chars().any(|c| c as u32 > 0xFF) {
         return None;
