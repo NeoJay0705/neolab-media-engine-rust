@@ -1,13 +1,13 @@
-//! RT: translation of `test/media-pipeline.test.ts` of the Node engine: 17 of its 18 `it` cases. The 18th, "every live playlist has
+//! RT: translation of `test/media-pipeline.test.ts` of the Node engine: all 18 of its `it` cases. The 18th, "every live playlist has
 //! exactly one PRELOAD-HINT …" (line 329, describe "V5: live playlist across a codec config change (pipeline -> store -> renderer)"
-//! at line 326), needs the hls store and moves to T6 (tasks document). None of the titles is templated. Each doc comment gives the
-//! exact Node title and its line in `test/media-pipeline.test.ts`.
+//! at line 326), needs the hls store and was added in T6 (the other 17 came with T5b). None of the titles is templated. Each doc
+//! comment gives the exact Node title and its line in `test/media-pipeline.test.ts`.
 //!
 //! `beforeAll` (the four FFmpeg-generated FLVs) runs once per test process. Golden-hash tracking is dropped by design.
 
 mod helpers;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -17,8 +17,14 @@ use helpers::media::{
     Ev, FlvTag, Recorder, create_media_pipeline_with, digest, feed, ffmpeg_decode, ffmpeg_flv,
     ffprobe_streams, hls, pipeline_deps, pipeline_with_now, read_flv, recorder, scratch_dir,
 };
+use neolab_media_engine::hls::playlist::render_playlist;
+use neolab_media_engine::hls::store::{HlsStore, StoreOptions};
 use neolab_media_engine::media::aac::parse_audio_specific_config;
+use neolab_media_engine::media::cutter::Hint;
 use neolab_media_engine::media::pipeline::{PipelineSink, codec_string};
+use neolab_media_engine::media::rendition::{
+    InitInfo, PipelineOutput, PipelinePart, PipelineSegmentEnd, PipelineSegmentStart,
+};
 use neolab_media_engine::rtmp::sink::{CloseReason, MediaSink, SinkControl};
 
 const NOW: i64 = 1_700_000_000_000;
@@ -558,4 +564,229 @@ fn a_codec_config_change_passes_the_info_of_the_new_init() {
     for i in &inits {
         assert!(codecs_match(&i.info.codecs), "{}", i.info.codecs);
     }
+}
+
+// ---------------------------------------------------------------- V5: live playlist across a codec config change
+
+/// `(msn, index)` of the first `URI="part-<msn>.<index>.m4s"` in `l` (`/URI="part-(\d+)\.(\d+)\.m4s"/`).
+fn part_uri(l: &str) -> (u64, u64) {
+    let rest = l
+        .split("URI=\"part-")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no part uri in {l}"));
+    let (msn, rest) = rest.split_once('.').unwrap();
+    let (index, _) = rest.split_once(".m4s\"").unwrap();
+    (msn.parse().unwrap(), index.parse().unwrap())
+}
+
+/// Records every output call and forwards it to the store's output (`wrapped` of the Node test).
+struct Wrapped {
+    rec: Rc<dyn PipelineOutput>,
+    out: Rc<dyn PipelineOutput>,
+    hinted: Rc<RefCell<Vec<Hint>>>,
+    produced: Rc<RefCell<std::collections::HashSet<(u64, u32)>>>,
+}
+
+impl PipelineOutput for Wrapped {
+    fn init(&self, v: u32, b: Bytes, i: InitInfo) {
+        self.rec.init(v, b.clone(), i.clone());
+        self.out.init(v, b, i);
+    }
+    fn segment_start(&self, e: PipelineSegmentStart) {
+        self.rec.segment_start(e.clone());
+        self.out.segment_start(e);
+    }
+    fn part(&self, e: PipelinePart) {
+        self.rec.part(e.clone());
+        self.produced.borrow_mut().insert((e.msn, e.index));
+        self.out.part(e);
+    }
+    fn hint(&self, e: Hint) {
+        self.rec.hint(e);
+        self.hinted.borrow_mut().push(e);
+        self.out.hint(e);
+    }
+    fn segment_end(&self, e: PipelineSegmentEnd) {
+        self.rec.segment_end(e.clone());
+        self.out.segment_end(e);
+    }
+    fn end(&self) {
+        self.rec.end();
+        self.out.end();
+    }
+}
+
+/// `every live playlist has exactly one PRELOAD-HINT and no segment tags without a following part; the hint is produced` (media-pipeline.test.ts:329)
+#[tokio::test]
+async fn every_live_playlist_has_exactly_one_preload_hint_and_no_segment_tags_without_a_following_part_the_hint_is_produced()
+ {
+    helpers::in_local(async {
+        const SEG_TAGS: [&str; 3] = [
+            "#EXT-X-DISCONTINUITY",
+            "#EXT-X-MAP:",
+            "#EXT-X-PROGRAM-DATE-TIME:",
+        ];
+        let fx = fx();
+        let store = HlsStore::new(StoreOptions {
+            hls: hls(),
+            logger: None,
+            now: Some(Rc::new(|| NOW)),
+        });
+        let out = store.output("c1", "s1");
+        let rec = recorder();
+        let hinted: Rc<RefCell<Vec<Hint>>> = Rc::default();
+        let produced: Rc<RefCell<std::collections::HashSet<(u64, u32)>>> = Rc::default();
+        let checks = Rc::new(Cell::new(0usize));
+        let saw_hint_at_discontinuity = Rc::new(Cell::new(false));
+        let tag_no = Rc::new(Cell::new(0usize));
+
+        let check = {
+            let (store, checks, saw, tag_no) = (
+                store.clone(),
+                checks.clone(),
+                saw_hint_at_discontinuity.clone(),
+                tag_no.clone(),
+            );
+            move || {
+                let what = format!("after tag {}", tag_no.get());
+                let Some(st) = store.get("c1") else { return };
+                if st.ended() {
+                    return;
+                }
+                let l: Vec<String> = render_playlist(&st.primary().view())
+                    .split('\n')
+                    .filter(|x| !x.is_empty())
+                    .map(String::from)
+                    .collect();
+                let hints: Vec<&String> = l
+                    .iter()
+                    .filter(|x| x.starts_with("#EXT-X-PRELOAD-HINT"))
+                    .collect();
+                assert_eq!(hints.len(), 1, "{what}: hints");
+                assert_eq!(l.last().unwrap(), hints[0], "{what}");
+                let body = &l[..l.len() - 1];
+                let (hm, hi) = part_uri(hints[0]);
+                let hint = (hm, hi);
+                let seq: u64 = l
+                    .iter()
+                    .find_map(|x| x.strip_prefix("#EXT-X-MEDIA-SEQUENCE:"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let complete = body.iter().filter(|x| x.starts_with("seg-")).count() as u64;
+                let last = body.last().unwrap();
+                if SEG_TAGS.iter().any(|t| last.starts_with(t)) {
+                    // the open segment has no part yet: only its part 0 (the hint) may follow its tags
+                    assert_eq!(hint, (seq + complete, 0), "{what}: hint after segment tags");
+                    if last.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
+                        && body.iter().any(|x| x == "#EXT-X-DISCONTINUITY")
+                    {
+                        saw.set(true);
+                    }
+                } else if last.starts_with("#EXT-X-PART:") {
+                    let cur = part_uri(last);
+                    assert!(
+                        [(cur.0, cur.1 + 1), (cur.0 + 1, 0)].contains(&hint),
+                        "{what}: hint follows the last part"
+                    );
+                } else {
+                    // last segment complete, next one not started yet (stream is between two segments)
+                    assert!(
+                        last.starts_with("seg-")
+                            && last.ends_with(".m4s")
+                            && last[4..last.len() - 4].bytes().all(|b| b.is_ascii_digit()),
+                        "{what}: {last}"
+                    );
+                    assert_eq!(
+                        hint,
+                        (seq + complete, 0),
+                        "{what}: hint after a complete segment"
+                    );
+                }
+                checks.set(checks.get() + 1);
+            }
+        };
+
+        let wrapped: Rc<dyn PipelineOutput> = Rc::new(Wrapped {
+            rec: rec.output.clone(),
+            out: out.clone(),
+            hinted: hinted.clone(),
+            produced: produced.clone(),
+        });
+        let mut deps = pipeline_deps(&rec, hls());
+        deps.output = wrapped;
+        deps.now = Some(Rc::new(|| NOW));
+        let sink = create_media_pipeline_with(deps, rec.ctl.clone());
+        // The store notifies HTTP waiters once per pipeline operation (microtask), so that is the state a client can see:
+        // check it there, and also after every input tag.
+        // (the store swallows listener errors, so failures are collected and asserted below)
+        let failures: Rc<RefCell<Vec<String>>> = Rc::default();
+        {
+            let failures = failures.clone();
+            let check = check.clone();
+            let _ = store.subscribe(move |_| {
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&check)) {
+                    failures.borrow_mut().push(
+                        e.downcast_ref::<String>()
+                            .cloned()
+                            .unwrap_or_else(|| "panic".into()),
+                    );
+                }
+            });
+        }
+        let offset_b = max_ts(&fx.a) + 100;
+        for t in &fx.a {
+            tag_no.set(tag_no.get() + 1);
+            feed(&sink, std::slice::from_ref(t), 0);
+            tokio::task::yield_now().await;
+        }
+        for t in &fx.b {
+            tag_no.set(tag_no.get() + 1);
+            feed(&sink, std::slice::from_ref(t), offset_b);
+            tokio::task::yield_now().await;
+        }
+        sink.close(CloseReason::Unpublished);
+        tokio::task::yield_now().await;
+        assert_eq!(*failures.borrow(), Vec::<String>::new());
+        assert!(rec.fails().is_empty());
+        assert!(checks.get() > 20, "{}", checks.get());
+
+        // the config change closed segment N-1 and hinted part 0 of N, the discontinuity segment
+        let events = rec.events();
+        let discont = rec
+            .segment_starts()
+            .into_iter()
+            .find(|s| s.discontinuity)
+            .unwrap();
+        let i_disc = events
+            .iter()
+            .position(|e| matches!(e, Ev::SegmentStart(s) if s.discontinuity))
+            .unwrap();
+        let i_end = events
+            .iter()
+            .position(|e| matches!(e, Ev::SegmentEnd(s) if s.msn + 1 == discont.msn))
+            .unwrap();
+        assert!(
+            matches!(&events[i_end + 1], Ev::Hint(h) if h.msn == discont.msn && h.index == 0),
+            "{:?}",
+            events[i_end + 1]
+        );
+        assert!(i_disc > i_end + 1);
+        assert!(saw_hint_at_discontinuity.get());
+        // every hinted part is eventually produced
+        assert!(hinted.borrow().len() > 10);
+        for h in hinted.borrow().iter() {
+            assert!(
+                produced.borrow().contains(&(h.msn, h.index)),
+                "hinted {}.{} produced",
+                h.msn,
+                h.index
+            );
+        }
+        // ended playlist: no hint
+        assert!(
+            !render_playlist(&store.get("c1").unwrap().primary().view()).contains("PRELOAD-HINT")
+        );
+    })
+    .await;
 }

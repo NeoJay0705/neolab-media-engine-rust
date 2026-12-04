@@ -7,10 +7,13 @@
 
 pub mod codec_vectors;
 pub mod harness;
+pub mod hls;
+pub mod hlsops;
 pub mod hook_server;
 pub mod media;
 pub mod moof;
 pub mod node;
+pub mod renditions;
 pub mod rtmp_client;
 
 use std::cell::RefCell;

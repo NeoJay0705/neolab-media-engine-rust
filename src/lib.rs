@@ -5,6 +5,8 @@
 pub mod admission;
 pub mod config;
 pub mod evloop;
+pub mod hls;
+pub mod http;
 pub mod identity;
 pub mod jsfmt;
 pub mod log;

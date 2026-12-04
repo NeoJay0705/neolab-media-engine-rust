@@ -34,4 +34,5 @@ Not in M1: the operations and metadata-protocol documents (G2) are added in M5, 
 | T4a | Accepted: 36 cases translated, evloop ordering tests, TLS texts identical to Node (54/54); RSA<2048 / P-521 keys recorded as design R4 | `081fca5` |
 | T4b | Accepted: 61 cases translated, 5× stable, P7 write queue (`netsock`) | `89d91fc` |
 | T5a | Accepted: 61 cases translated (84 fns), M1 flv rule tested, 16,551 flv/avc/aac and 489 fmp4 comparisons equal to Node | `84673ae` |
-| T5b | Accepted: 102 cases translated; pipeline parity with Node 106 runs / 3,495 events equal. `media-parse.test.ts:44` expects `unsupported_video_codec` (M1 flv rule) instead of `malformed_tag` until M3 | (this commit) |
+| T5b | Accepted: 102 cases translated; pipeline parity with Node 106 runs / 3,495 events equal. `media-parse.test.ts:44` expects `unsupported_video_codec` (M1 flv rule) instead of `malformed_tag` until M3 | `0914944` |
+| T6 | Accepted: 61 cases translated, 5× stable; hls store/playlist parity 850,938 comparisons and HTTP parity 291 raw requests equal to Node; own HTTP/1.1 server (design R5) | (this commit) |
