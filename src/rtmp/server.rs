@@ -1,7 +1,7 @@
 //! Port of `node:src/rtmp/server.ts`: the RTMP and RTMPS listeners, the connection registry and the limits.
 //!
-//! Not in M1 (M2): the PROXY protocol (`proxy.ts`, `readProxyHeader`, `wrapRaw`); `rtmp.proxyProtocol` / `rtmps.proxyProtocol`
-//! true is rejected at start by `config::load_config_for_start`. The place where Node reads the header is marked `// M2:`.
+//! The PROXY protocol (`readProxyHeader`, `wrapRaw`) is read per listener flag (`rtmp.proxyProtocol` / `rtmps.proxyProtocol`)
+//! straight from the TCP stream; RTMPS runs TLS over `prefixed::PrefixedStream` (the bytes read behind the header, then the socket).
 //!
 //! Ownership: the server state is `Rc<Inner>`; everything that outlives a call (connection dependencies, accept tasks,
 //! timers) holds a `Weak` or a clone, and the cycles through the connection set end when the connections close.
@@ -13,7 +13,9 @@ use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsAcceptor;
@@ -22,6 +24,8 @@ pub use super::connection::AdmissionResult;
 use super::connection::{AdmissionCallback, ConnectionDeps, RtmpConnection};
 use super::lifecycle::NoopObserver;
 pub use super::lifecycle::{LifecycleObserver, Snapshot};
+use super::prefixed::PrefixedStream;
+use super::proxy::{ProxyParser, ProxyResult};
 pub use super::sink::{CloseReason, IngestInfo, MediaSink, SinkControl, SinkFactory};
 use crate::config::Config;
 use crate::evloop::{self, TimerId};
@@ -146,7 +150,36 @@ fn tls_error_code(e: &io::Error) -> String {
     if e.kind() == io::ErrorKind::UnexpectedEof {
         return "socket_closed".to_string();
     }
+    io_code_or_message(e)
+}
+
+/// `errCode(e)` of a failed read: the Node `code`, else the message.
+fn io_code_or_message(e: &io::Error) -> String {
     netsock::io_error_code(e).unwrap_or_else(|| e.to_string())
+}
+
+/// Node's socket read size: one read of the PROXY header takes at most this many bytes.
+const READ_SIZE: usize = 64 * 1024;
+
+/// A socket in the PROXY header read or the TLS handshake: its timeout and whether the phase has ended (header done,
+/// rejected, timed out, handshake done, or destroyed by `close()`).
+#[derive(Default)]
+struct Phase {
+    timer: Cell<Option<TimerId>>,
+    done: Cell<bool>,
+}
+
+impl Phase {
+    /// Ends the phase and clears its timer. False when the phase had ended already.
+    fn finish(&self) -> bool {
+        if self.done.replace(true) {
+            return false;
+        }
+        if let Some(t) = self.timer.take() {
+            evloop::clear_timeout(t);
+        }
+        true
+    }
 }
 
 /// `createRtmpServer`. Errors: `rtmps` is configured but no TLS material was given.
@@ -197,7 +230,8 @@ impl Inner {
             .is_some_and(|m| self.registry.borrow().len() as u64 >= m)
     }
 
-    fn start_connection(self: &Rc<Self>, socket: Rc<Socket>, remote_address: &str) {
+    /// `initial`: bytes read behind a PROXY header, ingested after the socket was resumed (plain RTMP only).
+    fn start_connection(self: &Rc<Self>, socket: Rc<Socket>, remote_address: &str, initial: Bytes) {
         let w: Weak<Inner> = Rc::downgrade(self);
         let (w_closed, w_full, w_drain, w_acq, w_rel, w_reg, w_unreg) = (
             w.clone(),
@@ -261,9 +295,14 @@ impl Inner {
                 }),
             },
         );
-        self.connections.borrow_mut().push(conn);
+        self.connections.borrow_mut().push(Rc::clone(&conn));
         // After a PROXY header the raw socket was paused; a no-op for a socket that is already flowing.
+        // Resume BEFORE ingesting: if the leftover bytes start admission, the connection pauses the socket
+        // synchronously and that pause must stay in force while the hook is pending.
         socket.resume();
+        if !initial.is_empty() {
+            conn.ingest(initial);
+        }
     }
 
     fn add_raw(&self, destroy: Rc<dyn Fn()>) -> u64 {
@@ -285,7 +324,7 @@ impl Inner {
         self.raw_changed.notify_one();
     }
 
-    /// Both listeners: the TCP limit, accounting, (M2: the PROXY header,) and for RTMPS the TLS handshake (design §3.1).
+    /// Both listeners: the TCP limit, accounting, the PROXY header, and for RTMPS the TLS handshake (design §3.1).
     fn accept(self: &Rc<Self>, raw: TcpStream, addr: SocketAddr, secure: bool) {
         let remote = crate::nodenet::peer_address(&addr);
         if self.raw_sockets.borrow().len() as u64 >= self.config.rtmp.max_connections {
@@ -303,10 +342,137 @@ impl Inner {
             return;
         }
         let _ = raw.set_nodelay(true);
-        // M2: with `proxyProtocol` the PROXY header is read here (`readProxyHeader`) and `rest` / the source address of
-        // the header replace `remote`; until then the option is rejected at start.
+        // Counted from accept until the raw socket closes; the destroy hook is replaced as the socket moves on.
+        let id = self.add_raw(Rc::new(|| {}));
+        let proxy = match (&self.config.rtmps, secure) {
+            (Some(r), true) => r.proxy_protocol,
+            _ => self.config.rtmp.proxy_protocol,
+        };
+        if proxy {
+            self.read_proxy_header(id, raw, remote, secure);
+        } else {
+            self.hand_over(id, raw, Vec::new(), remote, secure);
+        }
+    }
+
+    /// The raw socket slot `id` is freed in the next immediate phase (Node: the `close` event after a destroy).
+    fn free_raw_soon(self: &Rc<Self>, id: u64) {
+        let w = Rc::downgrade(self);
+        evloop::set_immediate(move || {
+            if let Some(i) = w.upgrade() {
+                i.free_raw(id);
+            }
+        });
+    }
+
+    /// `readProxyHeader` (design §3.3): reads the header straight from the TCP stream (not through a `Socket`, whose
+    /// read-ahead could take bytes that belong to TLS or RTMP) with a timeout; hands `(address, rest)` over.
+    fn read_proxy_header(self: &Rc<Self>, id: u64, raw: TcpStream, remote: String, secure: bool) {
+        let phase = Rc::new(Phase::default());
+        let me = Rc::clone(self);
+        let (phase_task, remote_task) = (Rc::clone(&phase), remote.clone());
+        let task = tokio::task::spawn_local(async move {
+            let mut raw = raw;
+            let mut parser = ProxyParser::new();
+            let mut buf = vec![0u8; READ_SIZE];
+            let outcome: Result<(Option<String>, Vec<u8>), String> = loop {
+                match raw.read(&mut buf).await {
+                    Ok(0) => break Err("socket_closed".to_string()),
+                    Err(e) => break Err(io_code_or_message(&e)),
+                    Ok(n) => match parser.push(&buf[..n]) {
+                        Err(e) => break Err(e.message),
+                        Ok(ProxyResult::NotDone) => {}
+                        Ok(ProxyResult::Done { address, rest }) => break Ok((address, rest)),
+                    },
+                }
+            };
+            evloop::run_callback(|| {
+                if !phase_task.finish() {
+                    return;
+                }
+                match outcome {
+                    Ok((address, rest)) => {
+                        me.hand_over(id, raw, rest, address.unwrap_or(remote_task), secure);
+                    }
+                    Err(detail) => {
+                        me.logger.debug(
+                            "proxy header rejected",
+                            &[
+                                ("remoteAddress", json!(remote_task)),
+                                ("detail", json!(detail)),
+                            ],
+                        );
+                        drop(raw);
+                        me.free_raw_soon(id);
+                    }
+                }
+            });
+        });
+        let abort = task.abort_handle();
+        // close(): destroys the socket; Node logs from the raw `close` event (the `end` / `close` handler of the read).
+        let destroy: Rc<dyn Fn()> = {
+            let (w, phase, abort, remote) = (
+                Rc::downgrade(self),
+                Rc::clone(&phase),
+                abort.clone(),
+                remote.clone(),
+            );
+            Rc::new(move || {
+                if !phase.finish() {
+                    return;
+                }
+                abort.abort();
+                let (w, remote) = (w.clone(), remote.clone());
+                evloop::set_immediate(move || {
+                    if let Some(i) = w.upgrade() {
+                        i.logger.debug(
+                            "proxy header rejected",
+                            &[
+                                ("remoteAddress", json!(remote)),
+                                ("detail", json!("socket_closed")),
+                            ],
+                        );
+                        i.free_raw(id);
+                    }
+                });
+            })
+        };
+        self.set_raw_destroy(id, destroy);
+        // setTimeout(() => reject("timeout"), rtmp.idleTimeoutMs)
+        let (w, phase_timer) = (Rc::downgrade(self), Rc::clone(&phase));
+        phase.timer.set(Some(evloop::set_timeout_oneshot(
+            self.config.rtmp.idle_timeout_ms as f64,
+            move || {
+                phase_timer.timer.set(None);
+                if !phase_timer.finish() {
+                    return;
+                }
+                abort.abort();
+                if let Some(i) = w.upgrade() {
+                    i.logger.debug(
+                        "proxy header rejected",
+                        &[
+                            ("remoteAddress", json!(remote)),
+                            ("detail", json!("timeout")),
+                        ],
+                    );
+                    i.free_raw_soon(id);
+                }
+            },
+        )));
+    }
+
+    /// The socket is past the PROXY header (or has none): `rest` are the bytes read behind the header, `address` the
+    /// `remoteAddress`. Plain RTMP starts the connection on the socket; RTMPS runs TLS over the prefixed stream.
+    fn hand_over(
+        self: &Rc<Self>,
+        id: u64,
+        raw: TcpStream,
+        rest: Vec<u8>,
+        address: String,
+        secure: bool,
+    ) {
         if !secure {
-            let id = self.add_raw(Rc::new(|| {}));
             let sock = Socket::new(Box::new(raw));
             let s = Rc::clone(&sock);
             self.set_raw_destroy(id, Rc::new(move || s.destroy()));
@@ -316,29 +482,38 @@ impl Inner {
                     i.free_raw(id);
                 }
             });
-            self.start_connection(sock, &remote);
+            self.start_connection(sock, &address, Bytes::from(rest));
             return;
         }
+        // Read when each handshake starts, after the PROXY header (P7 design D8).
         let ctx = self.secure_context.borrow().clone();
         match ctx {
-            // Node: `raw.destroy()` (no slot was taken yet in the model: the socket is dropped)
-            None => drop(raw),
-            Some(ctx) => self.start_tls(raw, remote, ctx),
+            // Node: `raw.destroy()`
+            None => {
+                drop(raw);
+                self.free_raw_soon(id);
+            }
+            Some(ctx) => self.start_tls(id, PrefixedStream::new(rest, raw), address, ctx),
         }
     }
 
-    /// RTMPS (design D6): server-side TLS over the raw socket, then the connection takes over.
-    fn start_tls(self: &Rc<Self>, raw: TcpStream, remote: String, ctx: SecureContext) {
-        let id = self.add_raw(Rc::new(|| {}));
+    /// RTMPS (design D6): server-side TLS over the (prefixed) raw socket, then the connection takes over.
+    fn start_tls(
+        self: &Rc<Self>,
+        id: u64,
+        stream: PrefixedStream<TcpStream>,
+        remote: String,
+        ctx: SecureContext,
+    ) {
         let acceptor = TlsAcceptor::from(ctx);
-        let timer: Rc<Cell<Option<TimerId>>> = Rc::new(Cell::new(None));
+        let phase = Rc::new(Phase::default());
         let me = Rc::clone(self);
-        let (timer_task, remote_task) = (Rc::clone(&timer), remote.clone());
+        let (phase_task, remote_task) = (Rc::clone(&phase), remote.clone());
         let task = tokio::task::spawn_local(async move {
-            let res = acceptor.accept(raw).await;
+            let res = acceptor.accept(stream).await;
             evloop::run_callback(|| {
-                if let Some(t) = timer_task.take() {
-                    evloop::clear_timeout(t);
+                if !phase_task.finish() {
+                    return;
                 }
                 match res {
                     Ok(tls) => {
@@ -351,7 +526,7 @@ impl Inner {
                                 i.free_raw(id);
                             }
                         });
-                        me.start_connection(sock, &remote_task);
+                        me.start_connection(sock, &remote_task, Bytes::new());
                     }
                     Err(e) => {
                         me.logger.debug(
@@ -361,53 +536,62 @@ impl Inner {
                                 ("detail", json!(tls_error_code(&e))),
                             ],
                         );
-                        let w = Rc::downgrade(&me);
-                        evloop::set_immediate(move || {
-                            if let Some(i) = w.upgrade() {
-                                i.free_raw(id);
-                            }
-                        });
+                        me.free_raw_soon(id);
                     }
                 }
             });
         });
         let abort = task.abort_handle();
-        // Destroys the handshake and its raw socket; the slot is freed in the next immediate phase (Node: raw `close`).
-        let destroy_handshake: Rc<dyn Fn()> = {
-            let w = Rc::downgrade(self);
-            let timer = Rc::clone(&timer);
+        // close(): destroys the handshake and its raw socket. Node logs from the `close` of the TLS socket, which the
+        // `close` of the raw socket destroys (the `end` / `close` handler of the handshake).
+        let destroy: Rc<dyn Fn()> = {
+            let (w, phase, abort, remote) = (
+                Rc::downgrade(self),
+                Rc::clone(&phase),
+                abort.clone(),
+                remote.clone(),
+            );
             Rc::new(move || {
-                // The handshake timeout goes with the handshake (it is empty already when the timer fired itself).
-                if let Some(t) = timer.take() {
-                    evloop::clear_timeout(t);
+                if !phase.finish() {
+                    return;
                 }
                 abort.abort();
-                let w = w.clone();
+                let (w, remote) = (w.clone(), remote.clone());
                 evloop::set_immediate(move || {
                     if let Some(i) = w.upgrade() {
+                        i.logger.debug(
+                            "tls handshake failed",
+                            &[
+                                ("remoteAddress", json!(remote)),
+                                ("detail", json!("socket_closed")),
+                            ],
+                        );
                         i.free_raw(id);
                     }
                 });
             })
         };
-        self.set_raw_destroy(id, Rc::clone(&destroy_handshake));
+        self.set_raw_destroy(id, destroy);
         // setTimeout(() => fail("handshake_timeout"), rtmp.idleTimeoutMs)
-        let (w, remote_timer) = (Rc::downgrade(self), remote);
-        let timer_cb = Rc::clone(&timer);
-        timer.set(Some(evloop::set_timeout_oneshot(
+        let (w, phase_timer) = (Rc::downgrade(self), Rc::clone(&phase));
+        phase.timer.set(Some(evloop::set_timeout_oneshot(
             self.config.rtmp.idle_timeout_ms as f64,
             move || {
-                timer_cb.set(None);
+                phase_timer.timer.set(None);
+                if !phase_timer.finish() {
+                    return;
+                }
+                abort.abort();
                 if let Some(i) = w.upgrade() {
                     i.logger.debug(
                         "tls handshake failed",
                         &[
-                            ("remoteAddress", json!(remote_timer)),
+                            ("remoteAddress", json!(remote)),
                             ("detail", json!("handshake_timeout")),
                         ],
                     );
+                    i.free_raw_soon(id);
                 }
-                destroy_handshake();
             },
         )));
     }
@@ -572,7 +756,8 @@ impl RtmpServer {
         for c in conns {
             c.shutdown();
         }
-        // Sockets still in the TLS handshake have no connection object yet; the rest are already destroyed.
+        // Sockets still in the PROXY header read or the TLS handshake have no connection object yet (their destroy hook logs
+        // `proxy header rejected` / `tls handshake failed` with `socket_closed`, as Node does); the rest are already destroyed.
         let raws: Vec<_> = self.inner.raw_sockets.borrow().values().cloned().collect();
         for destroy in raws {
             destroy();

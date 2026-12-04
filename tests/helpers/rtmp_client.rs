@@ -1,5 +1,5 @@
 //! Port of `test/helpers/rtmp-client.ts`: `RawRtmpClient`, `buildAggregatePayload`, `buildDigestC1`, `c1Digest`,
-//! `verifyDigestReply`. `connectTls` is ported without the PROXY-prefix options (the PROXY protocol is M2).
+//! `verifyDigestReply`. `connectTls` has the PROXY-prefix options (`connect_tls_with`).
 //!
 //! The client runs on the test's `LocalSet`: one reader task (the Node `socket.on("data" | "close")`) and one writer task
 //! fed through a channel (the Node socket write queue), so every method is synchronous like its Node counterpart.
@@ -132,6 +132,65 @@ pub fn build_aggregate_payload(tags: &[FlvTag]) -> Vec<u8> {
 trait Io: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Io for T {}
 
+/// A stream whose first write carries `prefix` in front of the bytes (the PROXY header and the ClientHello in one write).
+struct FirstWritePrefix {
+    prefix: Option<Vec<u8>>,
+    inner: TcpStream,
+}
+
+impl AsyncRead for FirstWritePrefix {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FirstWritePrefix {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        let Some(p) = this.prefix.as_ref() else {
+            return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        };
+        let plen = p.len();
+        let joined = [p.as_slice(), buf].concat();
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, &joined) {
+            Poll::Ready(Ok(n)) if n >= plen => {
+                this.prefix = None;
+                Poll::Ready(Ok(n - plen))
+            }
+            Poll::Ready(Ok(n)) => {
+                // only a part of the prefix went out: send the rest of it with the next attempt
+                this.prefix = Some(p[n..].to_vec());
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub mod noverify {
     use rustls::DigitallySignedStruct;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -216,9 +275,28 @@ impl RawRtmpClient {
     }
 
     /// TLS client (certificate not verified).
-    #[allow(deprecated)]
     pub async fn connect_tls(port: u16) -> std::io::Result<RawRtmpClient> {
-        let s = TcpStream::connect(("127.0.0.1", port)).await?;
+        Self::connect_tls_with(port, None, false).await
+    }
+
+    /// `connectTls(port, { prefix, splitPrefix })`: `prefix` (a PROXY header) is sent in the same write as the first TLS
+    /// bytes, or alone first (with a 100 ms pause before the TLS bytes) with `split_prefix`.
+    #[allow(deprecated)]
+    pub async fn connect_tls_with(
+        port: u16,
+        prefix: Option<Vec<u8>>,
+        split_prefix: bool,
+    ) -> std::io::Result<RawRtmpClient> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
+        let mut joined = None;
+        if let Some(p) = prefix {
+            if split_prefix {
+                s.write_all(&p).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                joined = Some(p);
+            }
+        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
@@ -232,7 +310,13 @@ impl RawRtmpClient {
             "127.0.0.1".parse::<std::net::Ipv4Addr>().unwrap(),
         ));
         let t = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-            .connect(name, s)
+            .connect(
+                name,
+                FirstWritePrefix {
+                    prefix: joined,
+                    inner: s,
+                },
+            )
             .await?;
         Ok(Self::new(Box::new(t)))
     }

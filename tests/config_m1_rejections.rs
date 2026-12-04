@@ -1,4 +1,4 @@
-//! Rust-only (RO): the M1 start rejections of design §1 N6, and `config.example.json` through the start path.
+//! Rust-only (RO): the start rejections of design §1 N6 that remain after M2 (`transcode.encoder`, `recording.storage`), and `config.example.json` through the start path.
 //! The Node engine has no counterpart: its `loadConfig` accepts these values.
 
 use neolab_media_engine::config::{
@@ -49,41 +49,6 @@ fn config_example_json_loads_without_problems() {
     let c = load_config_for_start("config.example.json").unwrap();
     assert_eq!(c.node_id, "node-1");
     assert_eq!(load_config("config.example.json").unwrap(), c);
-}
-
-#[test]
-fn rtmp_proxy_protocol_is_rejected() {
-    let cfg = with("rtmp", "proxyProtocol", json!(true));
-    let f = TmpFile::new("rtmp-proxy", &cfg);
-    let e = load_config_for_start(f.path()).unwrap_err();
-    assert_eq!(
-        e.problems,
-        ["rtmp.proxyProtocol: not supported by this build yet (M2)"]
-    );
-    assert_eq!(
-        e.to_string(),
-        "invalid config:\n  - rtmp.proxyProtocol: not supported by this build yet (M2)"
-    );
-    assert!(
-        load_config(f.path()).is_ok(),
-        "the full schema still accepts it"
-    );
-}
-
-#[test]
-fn rtmps_proxy_protocol_is_rejected() {
-    let mut cfg = example();
-    cfg["rtmps"] = json!({ "certPath": "/c.pem", "keyPath": "/k.pem", "proxyProtocol": true });
-    let f = TmpFile::new("rtmps-proxy", &cfg);
-    let e = load_config_for_start(f.path()).unwrap_err();
-    assert_eq!(
-        e.problems,
-        ["rtmps.proxyProtocol: not supported by this build yet (M2)"]
-    );
-    assert_eq!(
-        e.to_string(),
-        "invalid config:\n  - rtmps.proxyProtocol: not supported by this build yet (M2)"
-    );
 }
 
 #[test]
@@ -138,7 +103,7 @@ fn recording_storage_present_is_rejected() {
 #[test]
 fn rejections_apply_after_a_successful_parse_and_do_not_hide_parse_problems() {
     // A config with a parse problem reports only the parse problems, even when it also enables a rejected feature.
-    let mut cfg = with("rtmp", "proxyProtocol", json!(true));
+    let mut cfg = with("transcode", "encoder", json!("cpu"));
     cfg["rtmp"]["port"] = json!(70000);
     let f = TmpFile::new("parse-first", &cfg);
     let e = load_config_for_start(f.path()).unwrap_err();
@@ -147,20 +112,16 @@ fn rejections_apply_after_a_successful_parse_and_do_not_hide_parse_problems() {
 
 #[test]
 fn several_rejections_are_reported_together_in_a_fixed_order() {
-    let mut cfg = with("rtmp", "proxyProtocol", json!(true));
-    cfg["transcode"]["encoder"] = json!("cpu");
-    cfg["rtmps"] = json!({ "certPath": "/c", "keyPath": "/k", "proxyProtocol": true });
+    let mut cfg = with("transcode", "encoder", json!("cpu"));
     cfg["recording"]["storage"] = json!({ "type": "dir", "path": "/x" });
     let f = TmpFile::new("all", &cfg);
     let e = load_config_for_start(f.path()).unwrap_err();
     assert_eq!(
         e.problems,
         [
-            "rtmp.proxyProtocol: not supported by this build yet (M2)",
-            "rtmps.proxyProtocol: not supported by this build yet (M2)",
             "transcode.encoder: only \"none\" is supported by this build yet (M3)",
             "recording.storage: not supported by this build yet (M4)",
         ]
     );
-    assert_eq!(start_error(&cfg).problems.len(), 4);
+    assert_eq!(start_error(&cfg).problems.len(), 2);
 }

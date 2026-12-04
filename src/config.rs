@@ -400,15 +400,9 @@ pub fn load_config_for_start(path: &str) -> Result<Config, ConfigError> {
 
 /// Design §1 N6: the full schema is accepted, but a value that enables a feature this build does not have yet
 /// fails the start. Each rejection is one problem; all that apply are reported together.
-// TODO(M2): remove the proxyProtocol rejections; TODO(M3): the transcode.encoder one; TODO(M4): the recording.storage one.
+// TODO(M3): the transcode.encoder one; TODO(M4): the recording.storage one.
 pub fn check_supported(config: &Config) -> Result<(), ConfigError> {
     let mut problems = Vec::new();
-    if config.rtmp.proxy_protocol {
-        problems.push("rtmp.proxyProtocol: not supported by this build yet (M2)".to_string());
-    }
-    if config.rtmps.as_ref().is_some_and(|r| r.proxy_protocol) {
-        problems.push("rtmps.proxyProtocol: not supported by this build yet (M2)".to_string());
-    }
     if config.transcode.encoder != TranscodeEncoder::None {
         problems.push(
             "transcode.encoder: only \"none\" is supported by this build yet (M3)".to_string(),

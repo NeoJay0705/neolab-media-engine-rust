@@ -97,29 +97,6 @@ fn rejected(name: &str, c: &Value, problem: &str) {
 }
 
 #[test]
-fn n6_rtmp_proxy_protocol_exits_1() {
-    let mut c = startable();
-    c["rtmp"]["proxyProtocol"] = json!(true);
-    rejected(
-        "rtmp-proxy",
-        &c,
-        "rtmp.proxyProtocol: not supported by this build yet (M2)",
-    );
-}
-
-#[test]
-fn n6_rtmps_proxy_protocol_exits_1() {
-    let (cert, key) = test_tls_files();
-    let mut c = startable();
-    c["rtmps"] = json!({ "host": "127.0.0.1", "port": 0, "certPath": cert, "keyPath": key, "proxyProtocol": true });
-    rejected(
-        "rtmps-proxy",
-        &c,
-        "rtmps.proxyProtocol: not supported by this build yet (M2)",
-    );
-}
-
-#[test]
 fn n6_transcode_encoder_other_than_none_exits_1() {
     for encoder in ["cpu", "gpu"] {
         let mut c = startable();
@@ -154,13 +131,13 @@ fn n6_recording_storage_exits_1() {
 #[test]
 fn n6_all_applicable_rejections_are_reported_together() {
     let mut c = startable();
-    c["rtmp"]["proxyProtocol"] = json!(true);
     c["transcode"] = json!({ "encoder": "cpu" });
+    c["recording"] = json!({ "storage": { "type": "dir", "path": "/does/not/matter" } });
     let o = rust(&Cfg::new("several", &c));
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&o.stderr),
-        "invalid config:\n  - rtmp.proxyProtocol: not supported by this build yet (M2)\n  - transcode.encoder: only \"none\" is supported by this build yet (M3)\n"
+        "invalid config:\n  - transcode.encoder: only \"none\" is supported by this build yet (M3)\n  - recording.storage: not supported by this build yet (M4)\n"
     );
 }
 

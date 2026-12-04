@@ -322,6 +322,8 @@ pub struct EngineOptions {
     pub rtmp: Vec<(&'static str, Value)>,
     /// Enables the RTMPS listener (ephemeral port, generated certificate).
     pub rtmps: bool,
+    /// `rtmps: { proxyProtocol: true }`: enables the RTMPS listener with the PROXY header read.
+    pub rtmps_proxy_protocol: bool,
     /// `hook.maxConcurrent`.
     pub hook_max_concurrent: Option<u64>,
     /// Logger level (default: debug).
@@ -372,9 +374,12 @@ pub async fn start_engine(opts: EngineOptions) -> Engine {
     for (k, v) in p2_required().as_object().unwrap() {
         raw[k] = v.clone();
     }
-    let tls_files = opts.rtmps.then(test_tls_files);
+    let tls_files = (opts.rtmps || opts.rtmps_proxy_protocol).then(test_tls_files);
     if let Some((cert, key)) = &tls_files {
         raw["rtmps"] = json!({ "host": "127.0.0.1", "port": 0, "certPath": cert, "keyPath": key });
+        if opts.rtmps_proxy_protocol {
+            raw["rtmps"]["proxyProtocol"] = json!(true);
+        }
     }
     if let Some(t) = &opts.transcode {
         raw["transcode"] = t.clone();
