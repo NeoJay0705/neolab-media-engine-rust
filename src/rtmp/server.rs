@@ -287,7 +287,7 @@ impl Inner {
 
     /// Both listeners: the TCP limit, accounting, (M2: the PROXY header,) and for RTMPS the TLS handshake (design §3.1).
     fn accept(self: &Rc<Self>, raw: TcpStream, addr: SocketAddr, secure: bool) {
-        let remote = addr.ip().to_string();
+        let remote = crate::nodenet::peer_address(&addr);
         if self.raw_sockets.borrow().len() as u64 >= self.config.rtmp.max_connections {
             drop(raw);
             if let Some(f) = &self.on_tcp_rejected {

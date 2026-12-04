@@ -16,6 +16,7 @@ pub mod moof;
 pub mod node;
 pub mod nodehttp;
 pub mod prom;
+pub mod proxy;
 pub mod renditions;
 pub mod rtmp_client;
 

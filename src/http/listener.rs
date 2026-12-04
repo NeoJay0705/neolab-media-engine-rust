@@ -82,7 +82,7 @@ impl PlainHttpServer {
                         Ok((stream, peer)) => {
                             let _ = stream.set_nodelay(true);
                             let me = Rc::clone(&me);
-                            evloop::run_callback(move || me.h1.serve_from(stream, peer.ip().to_string()));
+                            evloop::run_callback(move || me.h1.serve_from(stream, crate::nodenet::peer_address(&peer)));
                         }
                         Err(e) => {
                             let code = crate::netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
