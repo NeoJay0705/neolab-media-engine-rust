@@ -1,0 +1,173 @@
+//! Shared test helpers. Port of the Node helpers the T4a tests need (`test/helpers/harness.ts`: `startStubHook`).
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::future::Future;
+use std::rc::Rc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+use tokio::task::{AbortHandle, LocalSet};
+
+/// Runs `f` on a `LocalSet` (the engine runs on one thread with a `LocalSet`).
+pub async fn in_local<F: Future>(f: F) -> F::Output {
+    LocalSet::new().run_until(f).await
+}
+
+/// One request the stub received (`Stub.requests` of the Node helper: headers and body).
+#[derive(Clone, Debug)]
+pub struct StubRequest {
+    pub method: String,
+    pub path: String,
+    /// Header names lower-case, in the order received.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl StubRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// What the stub handler does with a request (the Node handler writes to `res`).
+pub enum StubReply {
+    Respond {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// Never answers (the connection stays open).
+    Hang,
+}
+
+impl StubReply {
+    /// `res.writeHead(200, {"Content-Type":"application/json"}); res.end(JSON.stringify(body))`
+    pub fn json(body: &serde_json::Value) -> StubReply {
+        StubReply::Respond {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(body).unwrap(),
+        }
+    }
+
+    pub fn status(status: u16, headers: &[(&str, &str)], body: &str) -> StubReply {
+        StubReply::Respond {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+}
+
+pub struct Stub {
+    pub url: String,
+    pub port: u16,
+    pub requests: Rc<RefCell<Vec<StubRequest>>>,
+    tasks: Rc<RefCell<Vec<AbortHandle>>>,
+}
+
+impl Stub {
+    /// `Stub.close()`: stops listening and drops every connection.
+    pub fn close(self) {
+        for t in self.tasks.borrow_mut().drain(..) {
+            t.abort();
+        }
+    }
+}
+
+/// `startStubHook(handler)`: an HTTP/1.1 server on 127.0.0.1 and an ephemeral port, URL `http://127.0.0.1:<port>/hook`.
+/// Must be called on a `LocalSet`.
+pub async fn start_stub_hook(handler: impl Fn(&StubRequest) -> StubReply + 'static) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests: Rc<RefCell<Vec<StubRequest>>> = Rc::new(RefCell::new(Vec::new()));
+    let tasks: Rc<RefCell<Vec<AbortHandle>>> = Rc::new(RefCell::new(Vec::new()));
+    let handler = Rc::new(handler);
+    let (reqs, task_list) = (Rc::clone(&requests), Rc::clone(&tasks));
+    let accept = tokio::task::spawn_local(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reqs, handler) = (Rc::clone(&reqs), Rc::clone(&handler));
+            let conn = tokio::task::spawn_local(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let (reqs, handler) = (Rc::clone(&reqs), Rc::clone(&handler));
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let body = body
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        let r = StubRequest {
+                            method: parts.method.to_string(),
+                            path: parts.uri.to_string(),
+                            headers: parts
+                                .headers
+                                .iter()
+                                .map(|(k, v)| {
+                                    (
+                                        k.as_str().to_string(),
+                                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                                    )
+                                })
+                                .collect(),
+                            body: String::from_utf8_lossy(&body).into_owned(),
+                        };
+                        reqs.borrow_mut().push(r.clone());
+                        match handler(&r) {
+                            StubReply::Hang => {
+                                std::future::pending::<
+                                    Result<hyper::Response<Full<Bytes>>, Infallible>,
+                                >()
+                                .await
+                            }
+                            StubReply::Respond {
+                                status,
+                                headers,
+                                body,
+                            } => {
+                                let mut b = hyper::Response::builder().status(status);
+                                for (k, v) in headers {
+                                    b = b.header(k, v);
+                                }
+                                Ok::<_, Infallible>(b.body(Full::new(Bytes::from(body))).unwrap())
+                            }
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+            task_list.borrow_mut().push(conn.abort_handle());
+        }
+    });
+    tasks.borrow_mut().push(accept.abort_handle());
+    Stub {
+        url: format!("http://127.0.0.1:{port}/hook"),
+        port,
+        requests,
+        tasks,
+    }
+}
+
+/// A URL on a port where nothing listens (port 1 is privileged and never listened on here).
+pub fn closed_port_url() -> String {
+    "http://127.0.0.1:1/hook".to_string()
+}
+
+pub const SHORT: Duration = Duration::from_millis(50);

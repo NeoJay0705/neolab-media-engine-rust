@@ -2,8 +2,13 @@
 //!
 //! One module per Node source file (design P1); the Node source of each module is named in its header.
 
+pub mod admission;
 pub mod config;
+pub mod evloop;
 pub mod identity;
 pub mod jsfmt;
 pub mod log;
 pub mod nodeerr;
+pub mod rtmp;
+pub mod tls;
+pub mod transcode;

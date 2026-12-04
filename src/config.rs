@@ -345,7 +345,7 @@ pub fn load_config(path: &str) -> Result<Config, ConfigError> {
 /// JSON.parse accepts a `\uD800`-style escape that is not half of a surrogate pair (the JS string then holds a lone
 /// surrogate); `serde_json` rejects it. A Rust string cannot hold one, so each such escape inside a string is replaced
 /// by U+FFFD (`\uFFFD`), which every check of the config (non-empty, regex, URL parsing) treats the same way.
-fn replace_lone_surrogate_escapes(text: &str) -> Cow<'_, str> {
+pub(crate) fn replace_lone_surrogate_escapes(text: &str) -> Cow<'_, str> {
     if !text.contains("\\u") {
         return Cow::Borrowed(text);
     }
