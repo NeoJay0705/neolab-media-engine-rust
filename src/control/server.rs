@@ -414,8 +414,12 @@ impl Ctx {
             if !matches!(pathname.as_deref(), Some("/health/live" | "/health/ready")) {
                 let counted = Rc::new(Cell::new(false));
                 let count = {
-                    let (m, r) = (Rc::clone(m), res.clone());
+                    // Weak: the callback sits in the response's own listener lists.
+                    let (m, r) = (Rc::clone(m), res.downgrade());
                     Rc::new(move || {
+                        let Some(r) = r.upgrade() else {
+                            return;
+                        };
                         if counted.get() || !r.headers_sent() {
                             return;
                         }

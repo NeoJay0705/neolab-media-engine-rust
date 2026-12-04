@@ -29,7 +29,12 @@
 //!
 //! Timeouts: after a response on a keep-alive connection the socket is closed after 5 s + 1 s without data (reset by data,
 //! disarmed when the next request head is complete); a request head not complete 60 s after the connection was opened
-//! or the previous message ended, and a request not complete after 300 s, are answered `408`, checked every 30 s.
+//! or the previous message ended, and a request not complete after 300 s, are answered `408`, checked every 30 s. The
+//! request is complete with its last body byte (llhttp's `on_message_complete`): a response that takes longer is not part of
+//! it, and a client that withholds the body is answered `408` while the handler reads it, while it holds the request, and
+//! after an early response (`tests/http_request_timeout.rs`). CR / LF before the request line and blanks after the method,
+//! the URL and a header's `:` are unbounded as in Node (they do not count toward the 16 KiB) and are dropped from the buffer
+//! as they are consumed, so an endless run of them costs no memory (`tests/http_flood.rs`).
 //!
 //! `close_idle_connections` closes the connections that completed at least one message, have no byte of the next one and
 //! no response pending (a fresh connection is not idle: `closeIdleConnections` leaves it open, as Node does).
@@ -50,8 +55,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::IoSlice;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
+use std::task::Context;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -350,6 +358,21 @@ struct Stream {
     drain_cbs: Vec<Rc<dyn Fn()>>,
 }
 
+thread_local! {
+    static LIVE_RESPONSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of response objects alive on this thread (a leak check for tests: a response that has ended must be dropped).
+pub fn live_responses() -> usize {
+    LIVE_RESPONSES.with(Cell::get)
+}
+
+impl Drop for ResInner {
+    fn drop(&mut self) {
+        LIVE_RESPONSES.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// `RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i` over the handler's `Connection` header.
 fn connection_close(headers: &[(String, String)]) -> bool {
     headers
@@ -371,8 +394,24 @@ fn connection_close(headers: &[(String, String)]) -> bool {
 #[derive(Clone)]
 pub struct ResponseHandle(Rc<ResInner>);
 
+/// A reference to a response that does not keep it alive: for a callback that is registered on the response and refers back
+/// to it (a strong reference there would be a cycle).
+#[derive(Clone)]
+pub struct WeakResponse(Weak<ResInner>);
+
+impl WeakResponse {
+    pub fn upgrade(&self) -> Option<ResponseHandle> {
+        self.0.upgrade().map(ResponseHandle)
+    }
+}
+
 impl ResponseHandle {
+    pub fn downgrade(&self) -> WeakResponse {
+        WeakResponse(Rc::downgrade(&self.0))
+    }
+
     fn new(keep_alive: bool, keep_alive_ms: u64, http11: bool) -> ResponseHandle {
+        LIVE_RESPONSES.with(|n| n.set(n.get() + 1));
         ResponseHandle(Rc::new(ResInner {
             keep_alive: Cell::new(keep_alive),
             keep_alive_ms,
@@ -592,6 +631,9 @@ impl ResponseHandle {
 
     /// `res.on("drain", f)`.
     pub fn on_drain(&self, f: impl Fn() + 'static) {
+        if self.destroyed() {
+            return; // no `drain` follows a destroyed response; the callback would only be kept alive
+        }
         self.0.st.borrow_mut().drain_cbs.push(Rc::new(f));
     }
 
@@ -609,9 +651,9 @@ impl ResponseHandle {
     pub fn on_finish(&self, f: impl FnOnce() + 'static) {
         if self.0.finished.get() {
             evloop::run_callback(f);
-        } else {
+        } else if !self.0.closed.get() {
             self.0.finish_cbs.borrow_mut().push(Box::new(f));
-        }
+        } // closed without `finish`: it never fires
     }
 
     /// `res.once("close", f)`: the response completed or the connection ended before. Runs at once when it already did.
@@ -626,12 +668,14 @@ impl ResponseHandle {
     /// `res.destroy()`: closes the connection.
     pub fn destroy(&self) {
         self.0.destroy.set(true);
-        {
+        let drain_cbs = {
             let mut st = self.0.st.borrow_mut();
             st.pending.clear();
             st.pending_len = 0;
             st.wlen = 0;
-        }
+            std::mem::take(&mut st.drain_cbs)
+        };
+        drop(drain_cbs); // `drain` cannot follow (`emit_drain` ignores a destroyed response)
         self.0.destroy_notify.notify_one();
     }
 
@@ -645,36 +689,52 @@ impl ResponseHandle {
         }
     }
 
+    /// `close`: the response is over, with or without `finish`. The listeners of an emitter that cannot emit again are
+    /// dropped (a callback that holds the response or its owner would otherwise keep it alive for ever): `finish` that did
+    /// not happen, `drain`, and the `close` listeners after they ran.
     fn fire_close(&self) {
         if self.0.closed.replace(true) {
             return;
         }
-        let cbs = std::mem::take(&mut *self.0.close_cbs.borrow_mut());
-        for f in cbs {
+        let close_cbs = std::mem::take(&mut *self.0.close_cbs.borrow_mut());
+        let finish_cbs = std::mem::take(&mut *self.0.finish_cbs.borrow_mut());
+        let drain_cbs = std::mem::take(&mut self.0.st.borrow_mut().drain_cbs);
+        for f in close_cbs {
             evloop::run_callback(f);
         }
+        drop((finish_cbs, drain_cbs));
     }
 }
 
 /// The request handler (`'request'` event).
 pub type Handler = Rc<dyn Fn(Request, ResponseHandle)>;
 
+/// `http.STATUS_CODES[code] || "unknown"` (the reason phrase of Node's `writeHead`). The table is Node's, compiled in from
+/// `tests/vectors/status_codes.json` (written by `tools/vectors/gen.mjs`).
 pub fn status_text(code: u16) -> &'static str {
-    match code {
-        100 => "Continue",
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        417 => "Expectation Failed",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "unknown",
-    }
+    static TABLE: OnceLock<Vec<(u16, String)>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let v: serde_json::Value = serde_json::from_str(STATUS_CODES_JSON)
+            .expect("tests/vectors/status_codes.json is valid JSON");
+        v["codes"]
+            .as_array()
+            .expect("codes is an array")
+            .iter()
+            .map(|e| {
+                (
+                    e["code"].as_u64().expect("code") as u16,
+                    e["reason"].as_str().expect("reason").to_string(),
+                )
+            })
+            .collect()
+    });
+    table
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map_or("unknown", |(_, r)| r.as_str())
 }
+
+const STATUS_CODES_JSON: &str = include_str!("../../tests/vectors/status_codes.json");
 
 /// `utcDate()`: `Fri, 04 Dec 2026 08:14:55 GMT`.
 pub fn http_date(ms: i64) -> String {
@@ -759,9 +819,51 @@ fn message_start(buf: &[u8]) -> Option<usize> {
 /// Parses a request head at the start of `buf`; errors are found in stream order, also in an incomplete head.
 /// `Ok(None)`: more bytes are needed.
 fn parse_head(buf: &[u8]) -> Result<Option<(Head, usize)>, HeadError> {
+    parse_head_runs(buf, &mut Vec::new())
+}
+
+/// Removes the byte ranges `runs` (ascending, disjoint) from `buf` in one pass.
+fn drop_runs(buf: &mut Vec<u8>, runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let (mut w, mut r) = (0, 0);
+    for &(a, b) in runs {
+        buf.copy_within(r..a, w);
+        w += a - r;
+        r = b;
+    }
+    let len = buf.len();
+    buf.copy_within(r..len, w);
+    buf.truncate(w + (len - r));
+}
+
+/// `parse_head` that also tells which bytes of `buf` carry no information: CR / LF before the request line, and all but the
+/// first byte of every run of spaces after the method, after the URL and after the `:` of a header (llhttp skips them and
+/// does not count them toward `maxHeaderSize`, so they are unbounded in Node too; dropping them from the buffer when the head
+/// is incomplete keeps the buffer, and the work of parsing it again after every read, bounded by the header size limit).
+/// The ranges are in `runs` (ascending) and valid when the result is `Ok(None)`.
+fn parse_head_runs(
+    buf: &[u8],
+    runs: &mut Vec<(usize, usize)>,
+) -> Result<Option<(Head, usize)>, HeadError> {
     let n = buf.len();
-    let Some(start) = message_start(buf) else {
+    let start = message_start(buf).unwrap_or(n);
+    if start > 0 {
+        runs.push((0, start));
+    }
+    if start >= n {
         return Ok(None);
+    }
+    // Skips a run of `ws` bytes at `p` (a run of 2 or more is recorded for dropping).
+    let skip = |p: &mut usize, tab: bool, runs: &mut Vec<(usize, usize)>| {
+        let from = *p;
+        while *p < n && (buf[*p] == b' ' || (tab && buf[*p] == b'\t')) {
+            *p += 1;
+        }
+        if *p - from > 1 {
+            runs.push((from + 1, *p));
+        }
     };
     let mut nread = 0usize; // URL + header names + header values
     macro_rules! count {
@@ -788,9 +890,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<(Head, usize)>, HeadError> {
     if !METHODS.contains(&method.as_str()) {
         return Err(HeadError::Bad);
     }
-    while p < n && buf[p] == b' ' {
-        p += 1;
-    }
+    skip(&mut p, false, runs);
     if p >= n {
         return Ok(None);
     }
@@ -846,9 +946,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<(Head, usize)>, HeadError> {
             version = (0, 9);
         }
         b' ' => {
-            while p < n && buf[p] == b' ' {
-                p += 1;
-            }
+            skip(&mut p, false, runs);
             let want = b"HTTP/d.d\r\n";
             for (k, w) in want.iter().enumerate() {
                 if p + k >= n {
@@ -907,9 +1005,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<(Head, usize)>, HeadError> {
             .map(|&b| (b as char).to_ascii_lowercase())
             .collect::<String>();
         p += 1;
-        while p < n && (buf[p] == b' ' || buf[p] == b'\t') {
-            p += 1;
-        }
+        skip(&mut p, true, runs);
         let value_start = p;
         while p >= n || buf[p] != b'\r' {
             if p >= n {
@@ -1397,7 +1493,8 @@ where
         // is not answered; one in a later chunk finds no response in flight and is answered with 400 / 431.
         let mut same_chunk = served;
         let head = loop {
-            match parse_head(&buf) {
+            let mut runs = Vec::new();
+            match parse_head_runs(&buf, &mut runs) {
                 Ok(Some((head, used))) => {
                     buf.drain(..used);
                     break head;
@@ -1409,7 +1506,11 @@ where
                     let code = if e == HeadError::Overflow { 431 } else { 400 };
                     return reject(io, code).await;
                 }
-                Ok(None) => same_chunk = false,
+                Ok(None) => {
+                    same_chunk = false;
+                    // The buffer keeps only what the head needs (CR / LF and runs of blanks are dropped as consumed).
+                    drop_runs(&mut buf, &runs);
+                }
             }
             let sleep = async {
                 match ka_armed {
@@ -1441,6 +1542,9 @@ where
         };
         conn.idle.set(false);
         conn.head_done.set(true);
+        if head.body == BodyKind::None {
+            message_complete(conn); // llhttp: `on_message_complete` ends the request timeout with the head
+        }
         let req = head.req;
         let mut keep_alive = head.keep_alive;
         if req.method == "CONNECT" {
@@ -1503,6 +1607,9 @@ where
                 res.fire_close();
                 return End::Destroy;
             }
+            if matches!(prog, Prog::Done) {
+                message_complete(conn);
+            }
             if res.0.outgoing.borrow().is_some() || res.0.streaming.get() || res.0.destroy.get() {
                 break;
             }
@@ -1525,6 +1632,9 @@ where
                 _ = res.0.stream_wake.notified() => {}
                 _ = res.0.destroy_notify.notified() => {}
                 _ = conn.kill.notified() => { body.abort(); res.fire_close(); return End::Destroy; }
+                // `requestTimeout` while the handler waits (for the request body, or holding the request): no response
+                // is in flight yet, so the 408 is sent (Node's `socketOnError` for `ERR_HTTP_REQUEST_TIMEOUT`).
+                _ = conn.expire.notified() => { body.abort(); res.fire_close(); return reject(io, 408).await; }
                 r = io.read(&mut tmp), if can_read => match r {
                     Ok(0) | Err(_) => { body.abort(); res.fire_close(); return End::Destroy; }
                     Ok(k) => buf.extend_from_slice(&tmp[..k]),
@@ -1567,7 +1677,10 @@ where
             match w {
                 Some(Ok(())) => {}
                 _ => {
+                    // The client went away (or the connection was killed) before the response was written: `close`
+                    // without `finish`, so that the close hooks (metrics) run.
                     body.abort();
+                    res.fire_close();
                     return End::Destroy;
                 }
             }
@@ -1584,13 +1697,19 @@ where
             if let Prog::Done = prog {
                 break;
             }
-            if buf.is_empty()
-                && read_more(io, conn, &mut buf, &mut tmp, &mut ka_armed, idle_ms, srv)
-                    .await
-                    .is_err()
-            {
-                body.abort();
-                return End::Destroy;
+            if buf.is_empty() {
+                match read_more(io, conn, &mut buf, &mut tmp, &mut ka_armed, idle_ms, srv).await {
+                    Ok(()) => {}
+                    Err(Stop::Expired) => {
+                        // the response is written, the request still incomplete after `requestTimeout`: Node answers 408
+                        body.abort();
+                        return reject(io, 408).await;
+                    }
+                    Err(Stop::Closed) => {
+                        body.abort();
+                        return End::Destroy;
+                    }
+                }
             }
             if matches!(prog, Prog::UntilEof) {
                 body.abort();
@@ -1599,6 +1718,9 @@ where
             if feed_body(&mut prog, &mut buf, &body).is_err() {
                 body.abort();
                 return End::Destroy;
+            }
+            if matches!(prog, Prog::Done) {
+                message_complete(conn);
             }
         }
         served = true;
@@ -1656,6 +1778,26 @@ fn feed_body(prog: &mut Prog, buf: &mut Vec<u8>, body: &ReqBody) -> Result<(), (
     Ok(())
 }
 
+/// Why `read_more` stopped.
+enum Stop {
+    /// The connection ended, was killed, or the keep-alive idle timeout ran out.
+    Closed,
+    /// The request timeout check expired the request.
+    Expired,
+}
+
+/// The request (head and body) is complete: it no longer counts toward `headersTimeout` / `requestTimeout`
+/// (llhttp's `on_message_complete` resets `last_message_start_`; the response is not part of it).
+fn message_complete(conn: &Conn) {
+    conn.msg_start.set(None);
+    conn.head_done.set(false);
+    // A check that fired while nothing was waiting for it must not answer the next request.
+    let mut n = std::pin::pin!(conn.expire.notified());
+    let _ = n
+        .as_mut()
+        .poll(&mut Context::from_waker(std::task::Waker::noop()));
+}
+
 /// Reads more bytes while skipping a request body (keep-alive idle timeout and the timeout check apply).
 async fn read_more<S: AsyncRead + Unpin>(
     io: &mut S,
@@ -1665,7 +1807,7 @@ async fn read_more<S: AsyncRead + Unpin>(
     ka_armed: &mut Option<Instant>,
     idle_ms: u64,
     _srv: &Rc<H1Server>,
-) -> Result<(), ()> {
+) -> Result<(), Stop> {
     let sleep = async {
         match *ka_armed {
             Some(d) => tokio::time::sleep_until(d).await,
@@ -1674,11 +1816,11 @@ async fn read_more<S: AsyncRead + Unpin>(
     };
     tokio::select! {
         biased;
-        _ = conn.kill.notified() => Err(()),
-        _ = conn.expire.notified() => Err(()),
-        _ = sleep => Err(()),
+        _ = conn.kill.notified() => Err(Stop::Closed),
+        _ = conn.expire.notified() => Err(Stop::Expired),
+        _ = sleep => Err(Stop::Closed),
         r = io.read(tmp) => match r {
-            Ok(0) | Err(_) => Err(()),
+            Ok(0) | Err(_) => Err(Stop::Closed),
             Ok(k) => {
                 buf.extend_from_slice(&tmp[..k]);
                 *ka_armed = Some(Instant::now() + Duration::from_millis(idle_ms));

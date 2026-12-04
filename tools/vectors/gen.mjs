@@ -3,10 +3,12 @@
 //
 // Regenerate (from the repository root, Node >= 22, Linux):
 //   node tools/vectors/gen.mjs
-// Writes tests/vectors/jsfmt.json and tests/vectors/nodeerr.json.
+// Writes tests/vectors/jsfmt.json, tests/vectors/nodeerr.json and tests/vectors/status_codes.json.
 // jsfmt.json is deterministic (fixed PRNG seed). nodeerr.json depends on the Node version and on Linux (errno table).
 // src/nodeerr.rs compiles tests/vectors/nodeerr.json in (include_str!), so regenerate it only deliberately.
+// src/http/h1.rs compiles tests/vectors/status_codes.json (Node's `http.STATUS_CODES`) in the same way.
 
+import { STATUS_CODES } from "node:http";
 import { createServer } from "node:net";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -151,3 +153,22 @@ writeFileSync(
   ].join("\n"),
 );
 console.log(`jsfmt cases: ${cases.length}, errno entries: ${errors.length}`);
+
+// ---------------------------------------------------------------- status codes
+
+// `http.STATUS_CODES`: the reason phrase of `res.writeHead(code)` (anything else is "unknown").
+writeFileSync(
+  join(outDir, "status_codes.json"),
+  [
+    "{",
+    `"generated_by": "tools/vectors/gen.mjs (Node ${process.version})",`,
+    '"codes": [',
+    Object.entries(STATUS_CODES)
+      .map(([code, reason]) => JSON.stringify({ code: Number(code), reason }))
+      .join(",\n"),
+    "]",
+    "}",
+    "",
+  ].join("\n"),
+);
+console.log(`status codes: ${Object.keys(STATUS_CODES).length}`);

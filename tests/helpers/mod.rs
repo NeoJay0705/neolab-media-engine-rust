@@ -14,6 +14,7 @@ pub mod media;
 pub mod metadata;
 pub mod moof;
 pub mod node;
+pub mod nodehttp;
 pub mod prom;
 pub mod renditions;
 pub mod rtmp_client;

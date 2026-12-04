@@ -229,11 +229,16 @@ impl Subscription {
                 reason: "client".to_string(),
             }),
         });
-        let (s1, s2, s3) = (Rc::clone(&sub), Rc::clone(&sub), Rc::clone(&sub));
+        let (s1, s2) = (Rc::clone(&sub), Rc::clone(&sub));
         sub.res.on_close(move || s1.cleanup());
         sub.res.on_finish(move || s2.cleanup());
         // `res.on("error", () => undefined)`: the close event follows.
+        // Weak: the callback sits in the response's drain list and the subscription owns the response.
+        let s3 = Rc::downgrade(&sub);
         sub.res.on_drain(move || {
+            let Some(s3) = s3.upgrade() else {
+                return;
+            };
             let coalescing = {
                 let mut st = s3.st.borrow_mut();
                 st.drained = true;

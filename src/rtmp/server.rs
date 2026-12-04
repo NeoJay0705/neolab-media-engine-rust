@@ -375,7 +375,12 @@ impl Inner {
         // Destroys the handshake and its raw socket; the slot is freed in the next immediate phase (Node: raw `close`).
         let destroy_handshake: Rc<dyn Fn()> = {
             let w = Rc::downgrade(self);
+            let timer = Rc::clone(&timer);
             Rc::new(move || {
+                // The handshake timeout goes with the handshake (it is empty already when the timer fired itself).
+                if let Some(t) = timer.take() {
+                    evloop::clear_timeout(t);
+                }
                 abort.abort();
                 let w = w.clone();
                 evloop::set_immediate(move || {
@@ -389,7 +394,7 @@ impl Inner {
         // setTimeout(() => fail("handshake_timeout"), rtmp.idleTimeoutMs)
         let (w, remote_timer) = (Rc::downgrade(self), remote);
         let timer_cb = Rc::clone(&timer);
-        timer.set(Some(evloop::set_timeout(
+        timer.set(Some(evloop::set_timeout_oneshot(
             self.config.rtmp.idle_timeout_ms as f64,
             move || {
                 timer_cb.set(None);

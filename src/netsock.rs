@@ -8,6 +8,10 @@
 //!   `stream.getDefaultHighWaterMark(false)` = 65536); that sets `writable_need_drain()`, and once the queue is empty
 //!   `SocketListener::drain` is called (`'drain'`). Used by the 256 KiB write-backlog close of the RTMP connection
 //!   (`node:src/rtmp/connection.ts:627`).
+//! - **Flush**: a stream may accept bytes it has not sent (`tokio_rustls` keeps ciphertext in rustls's buffer when TCP would
+//!   block). Bytes the stream accepted count in `writable_length()` until `poll_flush` completed, as they are not out yet; the
+//!   I/O task polls `poll_flush` with its own waker until it does (a plain TCP stream flushes at once, so there the
+//!   accounting is that of the bytes accepted).
 //! - **Read side**: a `Readable` in paused/flowing mode. While paused (or before a listener exists) the socket keeps
 //!   reading into its buffer until the buffer holds the high-water mark, then stops reading; end of input is noticed also
 //!   while paused when the buffer is empty (Node's `read(0)` after `push(null)`). `resume()` flows buffered chunks in a
@@ -92,6 +96,8 @@ pub struct Socket {
     // writable side
     wq: RefCell<VecDeque<Bytes>>,
     wlen: Cell<usize>,
+    /// Bytes the stream accepted (still in `wlen`) that are not flushed yet.
+    unflushed: Cell<usize>,
     need_drain: Cell<bool>,
     ended: Cell<bool>,
     shutdown_done: Cell<bool>,
@@ -116,6 +122,7 @@ impl Socket {
             end_emitted: Cell::new(false),
             wq: RefCell::new(VecDeque::new()),
             wlen: Cell::new(0),
+            unflushed: Cell::new(0),
             need_drain: Cell::new(false),
             ended: Cell::new(false),
             shutdown_done: Cell::new(false),
@@ -268,13 +275,25 @@ impl Socket {
                     match self.poll_stream_write(&mut cx, &data) {
                         Poll::Ready(Ok(n)) if n > 0 => {
                             data.advance(n);
-                            self.wlen.set(self.wlen.get() - n);
+                            self.unflushed.set(self.unflushed.get() + n);
                         }
                         Poll::Ready(Err(e)) => {
                             self.destroy_with_error(e);
                             return false;
                         }
                         _ => break,
+                    }
+                }
+                // What the stream took is out when it flushes at once (TCP); otherwise (TLS with the socket full) it stays
+                // counted and the I/O task, kicked below, flushes with its own waker.
+                if self.unflushed.get() > 0 {
+                    match self.poll_stream_flush(&mut cx) {
+                        Poll::Ready(Ok(())) => self.settle_unflushed(),
+                        Poll::Ready(Err(e)) => {
+                            self.destroy_with_error(e);
+                            return false;
+                        }
+                        Poll::Pending => self.kick(),
                     }
                 }
             }
@@ -288,6 +307,12 @@ impl Socket {
             evloop::queue_microtask(move || s.after_write());
         }
         ok
+    }
+
+    /// The stream flushed what it had accepted: those bytes are no longer counted.
+    fn settle_unflushed(&self) {
+        let n = self.unflushed.replace(0);
+        self.wlen.set(self.wlen.get() - n);
     }
 
     fn after_write(&self) {
@@ -352,6 +377,7 @@ impl Socket {
         drop(stream);
         self.wq.borrow_mut().clear();
         self.wlen.set(0);
+        self.unflushed.set(0);
         self.rbuf.borrow_mut().clear();
         self.rlen.set(0);
         self.kick(); // the I/O task exits
@@ -392,6 +418,14 @@ impl Socket {
         }
     }
 
+    fn poll_stream_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut g = self.stream.borrow_mut();
+        match g.as_mut() {
+            Some(s) => Pin::new(&mut **s).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
     fn poll_io(&self, cx: &mut Context<'_>, scratch: &mut BytesMut) -> Poll<IoEvent> {
         if self.destroyed.get() {
             return Poll::Ready(IoEvent::Exit);
@@ -423,17 +457,31 @@ impl Socket {
                             }
                         }
                     }
-                    self.wlen.set(self.wlen.get() - n);
-                    flushed = true;
+                    self.unflushed.set(self.unflushed.get() + n);
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(IoEvent::WriteError(e)),
                 Poll::Pending => break,
             }
         }
+        // What the stream accepted but has not sent (TLS) is flushed here, with this task's waker.
+        if self.unflushed.get() > 0 {
+            match self.poll_stream_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.settle_unflushed();
+                    flushed = true;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(IoEvent::WriteError(e)),
+                Poll::Pending => {}
+            }
+        }
         if flushed {
             return Poll::Ready(IoEvent::Flushed);
         }
-        if self.ended.get() && self.wq.borrow().is_empty() && !self.shutdown_done.get() {
+        if self.ended.get()
+            && self.wq.borrow().is_empty()
+            && self.unflushed.get() == 0
+            && !self.shutdown_done.get()
+        {
             let r = {
                 let mut g = self.stream.borrow_mut();
                 match g.as_mut() {

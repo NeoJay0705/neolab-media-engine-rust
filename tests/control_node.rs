@@ -1,7 +1,7 @@
 //! RO: `src/control/server.rs` (+ `DrainState`) against the Node engine (`$NODE_ENGINE_DIR/dist/control/server.js`). One `node`
 //! subprocess starts the Node control server (stub RTMP server and metadata handler, the same secrets) and sends the scripted
 //! requests with the `node:http` client; the Rust control server gets the same requests over a raw TCP client. Compared per
-//! request: the status, the headers the server sets (`cache-control`, `content-type`, `content-length`, `allow`,
+//! request: the status and the reason phrase (the raw status line), the headers the server sets (`cache-control`, `content-type`, `content-length`, `allow`,
 //! `www-authenticate`; `connection` only where the code sets it, the 413s) and the body.
 //!
 //! Script: health live/ready (all methods, `full`, draining), the draining API (valid and invalid bodies, oversize, methods,
@@ -250,7 +250,7 @@ const send = (op) => new Promise((resolve) => {
       const h = {};
       for (const k of KEEP) if (res.headers[k] !== undefined) h[k] = res.headers[k];
       if (res.statusCode === 413) h.connection = res.headers.connection ?? null;
-      resolve({ status: res.statusCode, headers: h, body: Buffer.concat(chunks).toString("utf8") });
+      resolve({ status: res.statusCode, reason: res.statusMessage, headers: h, body: Buffer.concat(chunks).toString("utf8") });
     });
     res.on("error", () => resolve({ error: true }));
   });
@@ -333,14 +333,12 @@ async fn send(port: u16, op: &Value) -> Value {
         .split_once("\r\n\r\n")
         .unwrap_or_else(|| panic!("no response to {op}: {text:?}"));
     let mut lines = h.split("\r\n");
-    let status: u64 = lines
-        .next()
-        .unwrap()
-        .split(' ')
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+    // The raw status line is compared: the code and the reason phrase (`res.statusMessage` on the Node side).
+    let status_line = lines.next().unwrap();
+    let mut parts = status_line.splitn(3, ' ');
+    assert_eq!(parts.next(), Some("HTTP/1.1"), "{status_line:?}");
+    let status: u64 = parts.next().unwrap().parse().unwrap();
+    let reason = parts.next().unwrap_or("");
     let mut headers = serde_json::Map::new();
     for l in lines {
         let (k, v) = l.split_once(": ").unwrap();
@@ -361,7 +359,7 @@ async fn send(port: u16, op: &Value) -> Value {
     if status == 413 && !headers.contains_key("connection") {
         headers.insert("connection".into(), Value::Null);
     }
-    json!({"status": status, "headers": headers, "body": b})
+    json!({"status": status, "reason": reason, "headers": headers, "body": b})
 }
 
 /// RO: the control server of Rust and of Node answer the same scripted requests alike.

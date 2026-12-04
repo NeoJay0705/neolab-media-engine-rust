@@ -480,6 +480,8 @@ fn blocking(name: &str, target: &str, during: Vec<Op>) -> Case {
 /// A response with the body decoded, for the "is it complete" check and for the report.
 struct Parsed {
     status: u16,
+    /// The raw status line (`HTTP/1.1 413 Payload Too Large`): the reason phrase is part of what is compared.
+    line: String,
 }
 
 /// The responses (status >= 200) complete in `raw`, with `heads[k]` telling that request k was HEAD; `eof`: the peer closed.
@@ -490,11 +492,8 @@ fn complete_responses(raw: &[u8], heads: &[bool], eof: bool) -> Vec<Parsed> {
     while let Some(he) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
         let head = String::from_utf8_lossy(&raw[pos..pos + he]).to_string();
         let mut it = head.split("\r\n");
-        let status: u16 = match it
-            .next()
-            .and_then(|l| l.split(' ').nth(1))
-            .and_then(|s| s.parse().ok())
-        {
+        let line = it.next().unwrap_or("").to_string();
+        let status: u16 = match line.split(' ').nth(1).and_then(|s| s.parse().ok()) {
             Some(s) => s,
             None => break,
         };
@@ -551,7 +550,7 @@ fn complete_responses(raw: &[u8], heads: &[bool], eof: bool) -> Vec<Parsed> {
         } else {
             break;
         }
-        out.push(Parsed { status });
+        out.push(Parsed { status, line });
         pos = end;
         k += 1;
     }
@@ -764,6 +763,22 @@ async fn run_case(p: &mut Pair, c: &Case, t: &mut Totals) {
             "response bytes differ\n  node: {}\n  rust: {}",
             show(&nm),
             show(&rm)
+        ));
+    }
+    // The raw status lines, response by response (a difference in the reason phrase alone shows here by name).
+    let (nl, rl): (Vec<String>, Vec<String>) = (
+        complete_responses(&node.raw, &c.head, true)
+            .into_iter()
+            .map(|p| p.line)
+            .collect(),
+        complete_responses(&rust.raw, &c.head, true)
+            .into_iter()
+            .map(|p| p.line)
+            .collect(),
+    );
+    if nl != rl {
+        problems.push(format!(
+            "status lines differ\n  node: {nl:?}\n  rust: {rl:?}"
         ));
     }
     if rust.closed != node.closed {

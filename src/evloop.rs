@@ -242,6 +242,12 @@ pub fn active_timer_count() -> usize {
     with(|s| s.queue.len())
 }
 
+/// Number of timer records kept: the pending ones and the fired ones that were not forgotten (`set_timeout` keeps its record
+/// until `clear_timeout`, so that it can be refreshed). A leak check for code that forgets to clear a timer.
+pub fn timer_table_len() -> usize {
+    with(|s| s.timers.len())
+}
+
 /// `queueMicrotask(cb)`.
 pub fn queue_microtask(cb: impl FnOnce() + 'static) {
     ensure_driver();

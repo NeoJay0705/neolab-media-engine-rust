@@ -391,8 +391,12 @@ impl Ctx {
             // P5 design §6: counted once per response, when headers were sent (a request dropped while held is not a response).
             let counted = Rc::new(Cell::new(false));
             let count = {
-                let (m, r, counted) = (Rc::clone(m), res.clone(), counted);
+                // Weak: the callback sits in the response's own listener lists.
+                let (m, r, counted) = (Rc::clone(m), res.downgrade(), counted);
                 Rc::new(move || {
+                    let Some(r) = r.upgrade() else {
+                        return;
+                    };
                     if counted.get() || !r.headers_sent() {
                         return;
                     }
@@ -488,6 +492,9 @@ impl Ctx {
     }
 }
 
+/// A TLS handshake in progress: its task and its timeout timer (empty once the timer fired).
+type Handshake = (AbortHandle, Rc<Cell<Option<evloop::TimerId>>>);
+
 struct ListenerHandle {
     stop: oneshot::Sender<()>,
     stopped: oneshot::Receiver<()>,
@@ -502,8 +509,8 @@ struct Inner {
     https: bool,
     listener: RefCell<Option<ListenerHandle>>,
     listening: Cell<bool>,
-    /// TLS handshakes in progress (raw sockets the HTTP server does not track yet): abort handles by id.
-    handshakes: RefCell<BTreeMap<u64, AbortHandle>>,
+    /// TLS handshakes in progress (raw sockets the HTTP server does not track yet): abort handle and timeout timer by id.
+    handshakes: RefCell<BTreeMap<u64, Handshake>>,
     next_handshake: Cell<u64>,
     handshakes_changed: Notify,
 }
@@ -602,7 +609,9 @@ impl Inner {
                 }
             });
         });
-        self.handshakes.borrow_mut().insert(id, task.abort_handle());
+        self.handshakes
+            .borrow_mut()
+            .insert(id, (task.abort_handle(), Rc::clone(&timer)));
         let w = Rc::downgrade(self);
         let timer_cb = Rc::clone(&timer);
         // `handshakeTimeout: config.rtmp.idleTimeoutMs`
@@ -624,7 +633,11 @@ impl Inner {
 
     fn abort_handshake(&self, id: u64) {
         let h = self.handshakes.borrow_mut().remove(&id);
-        if let Some(h) = h {
+        if let Some((h, timer)) = h {
+            // The timeout timer goes with the handshake (when it fired itself the cell is empty already).
+            if let Some(t) = timer.take() {
+                evloop::clear_timeout(t);
+            }
             h.abort();
         }
         self.handshakes_changed.notify_waiters();
