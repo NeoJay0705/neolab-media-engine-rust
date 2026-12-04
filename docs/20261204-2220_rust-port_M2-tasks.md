@@ -18,3 +18,6 @@ Standing acceptance for every task: `cargo fmt --check`, `cargo clippy --all-tar
 
 | Task | Result | Commit |
 |---|---|---|
+| M2-T1 | Accepted: 15 proxy cases translated; parser parity with Node 48,464 inputs (seed `0x4e454f4c50524f58`), 0 mismatches; `nodenet` forms equal to Node on 36,010 strings; peer address with `%<ifname>` also used by the control/metadata listener (`remoteAddress` of the metadata hub). A Node `SocketAddress` throw (`Invalid socket address`) leaves the Node parser as a plain `Error`; Rust returns a `ProtocolError` with the same message (only the message is observable) | `d3721fa` |
+| M2-T2 | Accepted: 25 rtmp-proxy cases, 5× stable; header timer and close-log cases in `handshake_timers`; `main_proxy` (release) incl. SIGTERM exit 0 with sockets in header read / handshake; mutation checks fail as expected. Close-time debug lines are equal to Node's but written before `close()` resolves (Node: just after); runtime event order, not required by S3 | `d0dd2b1` |
+| M2-T3 | Accepted: 18 reload cases, 5× stable; `ignoredKeys` / Config-shape parity with Node: 349 configs, 23,849 leaf values over 79 paths, 2,100 pairs, 0 mismatches (seed `0x4e454f4c52454c4f`); BB p7-reload passes 3× with the release binary (wrapper log shows the Rust binary) and once more in the main agent's run; `main_sighup.rs` removed | (this commit) |

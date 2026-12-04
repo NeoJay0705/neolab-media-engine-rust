@@ -7,7 +7,8 @@
 //! M1 cuts (design §5, N6), each marked where it would be:
 //! - M3: `checkEncoderAtStart`, `createTranscodeRuntime` beyond the capacity (the probe, the factory), `transcode.probe.stop()`.
 //! - M4: the recorder (`recording.storage` is rejected at start).
-//! - M2: the reloader; SIGHUP is logged and ignored.
+//!
+//! SIGHUP reloads the configuration (`reload::create_reloader`, `main.ts:139-140`).
 
 use std::cell::{Cell, OnceCell};
 use std::io;
@@ -40,6 +41,7 @@ use crate::metrics::engine::{
 use crate::metrics::server::{MetricsServer, MetricsServerOptions, create_metrics_server};
 use crate::nodeerr;
 use crate::reload::credentials::Credentials;
+use crate::reload::{ReloadDeps, create_reloader};
 use crate::rtmp::lifecycle::{LifecycleObserver, Snapshot};
 use crate::rtmp::server::{RtmpServer, RtmpServerOptions, create_rtmp_server};
 use crate::rtmp::sink::{CloseReason, IngestInfo, MediaSink, SinkControl, SinkError, SinkFactory};
@@ -321,7 +323,7 @@ fn make_sink_factory(config: Rc<Config>, logger: Logger, store: HlsStore) -> Sin
 /// `run(config, configPath)`: starts the engine and returns once every listener is bound and the signal handlers are
 /// installed; the engine then lives on the `LocalSet` until `closing` exits the process. An `Err` is a thrown error:
 /// the caller prints `error: <text>` and exits with code 1.
-pub async fn run(config: Config, _config_path: &str) -> Result<(), String> {
+pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
     let config = Rc::new(config);
     let logger = create_logger(None, None, Some(config.log.level));
     let boot_id = new_boot_id();
@@ -512,15 +514,22 @@ pub async fn run(config: Config, _config_path: &str) -> Result<(), String> {
             }));
     }
 
-    // P7 design D1: installed before the first listener binds. M2: the reloader reloads the config here (main.ts:139-140);
-    // until then SIGHUP is logged and ignored.
+    // P7 design D1: installed before the first listener binds (nothing above awaits). The reload runs synchronously
+    // (main.ts:139-140).
     {
-        let l = logger.clone();
+        let reloader = create_reloader(ReloadDeps {
+            config: Rc::clone(&config),
+            credentials: Rc::clone(&credentials),
+            http: http.clone(),
+            rtmp: rtmp.clone(),
+            logger: logger.clone(),
+            on_result: metrics
+                .clone()
+                .map(|m| Box::new(move |ok: bool| m.config_reload(ok)) as Box<dyn Fn(bool)>),
+        });
+        let path = config_path.to_string();
         on_process_signal(SignalKind::hangup(), move || {
-            l.info(
-                "config reload not supported by this build yet (M2)",
-                &[("signal", json!("SIGHUP"))],
-            );
+            let _ = reloader.reload(&path);
         })?;
     }
 

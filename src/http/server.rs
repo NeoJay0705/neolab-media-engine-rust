@@ -574,7 +574,7 @@ pub fn create_http_server(opts: HttpServerOptions) -> Result<HttpServer, String>
 }
 
 /// The `https` server's secure context: `create_secure_context` plus Node's default ALPN `http/1.1`.
-fn http_secure_context(m: &TlsMaterial) -> Result<SecureContext, String> {
+pub(crate) fn http_secure_context(m: &TlsMaterial) -> Result<SecureContext, String> {
     let ctx = create_secure_context(m)?;
     let mut cfg = (*ctx).clone();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];

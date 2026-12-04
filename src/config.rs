@@ -391,6 +391,172 @@ pub(crate) fn replace_lone_surrogate_escapes(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+impl Config {
+    /// The config as Node's parsed `Config` object (`node:src/config/index.ts` `parseConfig`): same key names and paths,
+    /// defaults filled, absent optional keys absent, numbers as JSON numbers, secret lists as arrays. The `ignored` log
+    /// field of a reload is made of these key paths (`reload::ignored_keys` flattens this value).
+    pub fn to_node_json(&self) -> Value {
+        use serde_json::json;
+        let mut o = Map::new();
+        o.insert("nodeId".into(), json!(self.node_id));
+        let r = &self.rtmp;
+        let mut rtmp = Map::new();
+        rtmp.insert("host".into(), json!(r.host));
+        rtmp.insert("port".into(), json!(r.port));
+        rtmp.insert("idleTimeoutMs".into(), json!(r.idle_timeout_ms));
+        rtmp.insert("startupTimeoutMs".into(), json!(r.startup_timeout_ms));
+        rtmp.insert("noMediaTimeoutMs".into(), json!(r.no_media_timeout_ms));
+        rtmp.insert("stallTimeoutMs".into(), json!(r.stall_timeout_ms));
+        rtmp.insert(
+            "maxConnectionDurationMs".into(),
+            json!(r.max_connection_duration_ms),
+        );
+        rtmp.insert("maxMessageBytes".into(), json!(r.max_message_bytes));
+        rtmp.insert("maxConnections".into(), json!(r.max_connections));
+        if let Some(n) = r.max_streams {
+            rtmp.insert("maxStreams".into(), json!(n));
+        }
+        rtmp.insert("maxIngestBitrate".into(), json!(r.max_ingest_bitrate));
+        rtmp.insert(
+            "ingestBitrateWindowSec".into(),
+            json!(r.ingest_bitrate_window_sec),
+        );
+        rtmp.insert("proxyProtocol".into(), json!(r.proxy_protocol));
+        rtmp.insert(
+            "timestampToleranceMs".into(),
+            json!(r.timestamp_tolerance_ms),
+        );
+        rtmp.insert("timestampJumpMs".into(), json!(r.timestamp_jump_ms));
+        o.insert("rtmp".into(), Value::Object(rtmp));
+        if let Some(s) = &self.rtmps {
+            o.insert(
+                "rtmps".into(),
+                json!({
+                    "host": s.host, "port": s.port, "proxyProtocol": s.proxy_protocol,
+                    "certPath": s.cert_path, "keyPath": s.key_path,
+                }),
+            );
+        }
+        o.insert(
+            "hook".into(),
+            json!({
+                "url": self.hook.url, "secret": self.hook.secret,
+                "timeoutMs": self.hook.timeout_ms, "maxConcurrent": self.hook.max_concurrent,
+            }),
+        );
+        let mut http = Map::new();
+        http.insert("host".into(), json!(self.http.host));
+        http.insert("port".into(), json!(self.http.port));
+        if let Some(s) = &self.http.shield_secret {
+            http.insert("shieldSecret".into(), json!(s));
+        }
+        if let Some(t) = &self.http.tls {
+            http.insert(
+                "tls".into(),
+                json!({ "certPath": t.cert_path, "keyPath": t.key_path }),
+            );
+        }
+        o.insert("http".into(), Value::Object(http));
+        let h = &self.hls;
+        let mut hls = Map::new();
+        hls.insert("partTargetMs".into(), json!(h.part_target_ms));
+        hls.insert("segmentTargetMs".into(), json!(h.segment_target_ms));
+        hls.insert(
+            "maxSegmentDurationSec".into(),
+            json!(h.max_segment_duration_sec),
+        );
+        hls.insert("extraWindowSegments".into(), json!(h.extra_window_segments));
+        if let Some(n) = h.hold_timeout_ms {
+            hls.insert("holdTimeoutMs".into(), json!(n));
+        }
+        hls.insert("retentionMs".into(), json!(h.retention_ms));
+        o.insert("hls".into(), Value::Object(hls));
+        o.insert(
+            "control".into(),
+            json!({ "host": self.control.host, "port": self.control.port, "secret": self.control.secret }),
+        );
+        let m = &self.metadata;
+        o.insert(
+            "metadata".into(),
+            json!({
+                "secret": m.secret, "batchMaxMessages": m.batch_max_messages,
+                "batchMaxWaitMs": m.batch_max_wait_ms, "noProgressTimeoutMs": m.no_progress_timeout_ms,
+                "heartbeatIntervalMs": m.heartbeat_interval_ms,
+            }),
+        );
+        o.insert(
+            "events".into(),
+            json!({
+                "url": self.events.url, "timeoutMs": self.events.timeout_ms,
+                "bufferSize": self.events.buffer_size,
+            }),
+        );
+        o.insert(
+            "advertise".into(),
+            json!({ "mediaUrl": self.advertise.media_url, "controlUrl": self.advertise.control_url }),
+        );
+        let mut shutdown = Map::new();
+        if let Some(n) = self.shutdown.max_drain_wait_ms {
+            shutdown.insert("maxDrainWaitMs".into(), json!(n));
+        }
+        shutdown.insert(
+            "flushTimeoutMs".into(),
+            json!(self.shutdown.flush_timeout_ms),
+        );
+        shutdown.insert(
+            "recordingFlushTimeoutMs".into(),
+            json!(self.shutdown.recording_flush_timeout_ms),
+        );
+        o.insert("shutdown".into(), Value::Object(shutdown));
+        o.insert(
+            "metrics".into(),
+            json!({ "enabled": self.metrics.enabled, "host": self.metrics.host, "port": self.metrics.port }),
+        );
+        o.insert("log".into(), json!({ "level": self.log.level.as_str() }));
+        let t = &self.transcode;
+        o.insert(
+            "transcode".into(),
+            json!({
+                "encoder": t.encoder.as_str(), "ffmpegPath": t.ffmpeg_path, "maxEncoders": t.max_encoders,
+                "compatBitrateKbps": t.compat_bitrate_kbps, "audioBitrateKbps": t.audio_bitrate_kbps,
+                "stallTimeoutMs": t.stall_timeout_ms, "maxInputBufferMs": t.max_input_buffer_ms,
+                "restartMaxDelayMs": t.restart_max_delay_ms, "gpuProbeIntervalMs": t.gpu_probe_interval_ms,
+            }),
+        );
+        let rc = &self.recording;
+        let mut rec = Map::new();
+        match &rc.storage {
+            None => {}
+            Some(StorageConfig::Dir(d)) => {
+                rec.insert(
+                    "storage".into(),
+                    json!({ "type": "dir", "path": d.path, "prefix": d.prefix }),
+                );
+            }
+            Some(StorageConfig::S3(s)) => {
+                rec.insert(
+                    "storage".into(),
+                    json!({
+                        "type": "s3", "endpoint": s.endpoint, "region": s.region, "bucket": s.bucket,
+                        "accessKeyId": s.access_key_id, "secretAccessKey": s.secret_access_key,
+                        "pathStyle": s.path_style, "prefix": s.prefix,
+                    }),
+                );
+            }
+        }
+        rec.insert("maxBufferBytes".into(), json!(rc.max_buffer_bytes));
+        rec.insert(
+            "maxConcurrentUploads".into(),
+            json!(rc.max_concurrent_uploads),
+        );
+        rec.insert("retryTimeoutMs".into(), json!(rc.retry_timeout_ms));
+        rec.insert("requestTimeoutMs".into(), json!(rc.request_timeout_ms));
+        rec.insert("indexIntervalMs".into(), json!(rc.index_interval_ms));
+        o.insert("recording".into(), Value::Object(rec));
+        Value::Object(o)
+    }
+}
+
 /// `load_config` plus the M1 start rejections of design §1 N6. This is what the binary uses.
 pub fn load_config_for_start(path: &str) -> Result<Config, ConfigError> {
     let config = load_config(path)?;
