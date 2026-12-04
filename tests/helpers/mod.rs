@@ -1,5 +1,11 @@
-//! Shared test helpers. Port of the Node helpers the T4a tests need (`test/helpers/harness.ts`: `startStubHook`).
+//! Shared test helpers (one module tree). Port of the Node helpers the tests need: `test/helpers/harness.ts`
+//! (`startStubHook` here, the rest in `harness`), `test/helpers/rtmp-client.ts` (`rtmp_client`), and the Node example hook
+//! server run as a subprocess (`hook_server`).
 #![allow(dead_code)]
+
+pub mod harness;
+pub mod hook_server;
+pub mod rtmp_client;
 
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -47,6 +53,54 @@ pub enum StubReply {
     },
     /// Never answers (the connection stays open).
     Hang,
+    /// Answers with the reply that is sent through the channel (Node: the handler keeps `res` and ends it later); never
+    /// answers when the sender is dropped. `on_abort` runs when the client closes the connection before the answer.
+    Later {
+        rx: tokio::sync::oneshot::Receiver<StubReply>,
+        on_abort: Option<Box<dyn FnOnce()>>,
+    },
+}
+
+/// Runs the closure when dropped (the service future is dropped when the client closes the connection).
+struct OnDrop(Option<Box<dyn FnOnce()>>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+type StubResponse = Result<hyper::Response<Full<Bytes>>, Infallible>;
+
+fn answer(reply: StubReply) -> std::pin::Pin<Box<dyn Future<Output = StubResponse>>> {
+    Box::pin(async move {
+        match reply {
+            StubReply::Hang => std::future::pending::<StubResponse>().await,
+            StubReply::Respond {
+                status,
+                headers,
+                body,
+            } => {
+                let mut b = hyper::Response::builder().status(status);
+                for (k, v) in headers {
+                    b = b.header(k, v);
+                }
+                Ok(b.body(Full::new(Bytes::from(body))).unwrap())
+            }
+            StubReply::Later { rx, on_abort } => {
+                let mut guard = OnDrop(on_abort);
+                match rx.await {
+                    Ok(r) => {
+                        guard.0 = None;
+                        answer(r).await
+                    }
+                    Err(_) => std::future::pending::<StubResponse>().await,
+                }
+            }
+        }
+    })
 }
 
 impl StubReply {
@@ -78,12 +132,19 @@ pub struct Stub {
     tasks: Rc<RefCell<Vec<AbortHandle>>>,
 }
 
-impl Stub {
-    /// `Stub.close()`: stops listening and drops every connection.
-    pub fn close(self) {
+impl Drop for Stub {
+    /// A stub that is dropped is closed (the Node tests register `stub.close()` as a cleanup).
+    fn drop(&mut self) {
         for t in self.tasks.borrow_mut().drain(..) {
             t.abort();
         }
+    }
+}
+
+impl Stub {
+    /// `Stub.close()`: stops listening and drops every connection.
+    pub fn close(self) {
+        drop(self);
     }
 }
 
@@ -128,25 +189,7 @@ pub async fn start_stub_hook(handler: impl Fn(&StubRequest) -> StubReply + 'stat
                             body: String::from_utf8_lossy(&body).into_owned(),
                         };
                         reqs.borrow_mut().push(r.clone());
-                        match handler(&r) {
-                            StubReply::Hang => {
-                                std::future::pending::<
-                                    Result<hyper::Response<Full<Bytes>>, Infallible>,
-                                >()
-                                .await
-                            }
-                            StubReply::Respond {
-                                status,
-                                headers,
-                                body,
-                            } => {
-                                let mut b = hyper::Response::builder().status(status);
-                                for (k, v) in headers {
-                                    b = b.header(k, v);
-                                }
-                                Ok::<_, Infallible>(b.body(Full::new(Bytes::from(body))).unwrap())
-                            }
-                        }
+                        answer(handler(&r)).await
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
