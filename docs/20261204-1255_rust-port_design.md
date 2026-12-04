@@ -22,7 +22,7 @@ This document fixes the design shared by all milestones and the M1 detail. M2–
 |---|---|
 | Language and target | Rust stable (local toolchain 1.98), edition 2024; `rust-version` set in `Cargo.toml`; target `x86_64-unknown-linux-gnu` (G3) |
 | Crate layout | One package `neolab-media-engine`: library (`src/lib.rs`, all modules) + binary (`src/main.rs`), so Rust tests can call modules like the Node in-process tests do |
-| Async runtime | `tokio` (`rt`, `net`, `time`, `signal`, `io-util`, `macros`; `test-util` for paused time in tests) with `LocalSet` |
+| Async runtime | `tokio` (`rt`, `net`, `time`, `signal`, `io-util`, `macros`; from M3 `process` for the FFmpeg children, M3 addendum M3-D1; `test-util` for paused time in tests) with `LocalSet` |
 | HTTP server and client | `hyper` 1.x + `hyper-util` + `http-body-util` (HTTP/1.1 keep-alive, as Node design §1). Client for hook and events: `hyper-util` legacy client with `hyper-rustls` |
 | TLS | `rustls` with the `ring` provider, `tokio-rustls`; PEM via `rustls-pki-types`. Outbound trust roots: `webpki-roots` (Mozilla bundle, the same source as Node's bundled roots used by `fetch`) |
 | JSON, URL | `serde_json`; `url` (WHATWG URL Standard, the same rules as Node `new URL`) |
@@ -94,7 +94,7 @@ The traceability document maps all 68 files. Methods:
 - **RT**: the Node test file (or the listed cases) is translated to one Rust test file with the same case names and expected values. The Node test helpers a file needs are translated with it (`tests/helpers/`); the owning task is named in the tasks document. Golden-hash checks inside these files are dropped (requirements F2) and covered by DF.
   - Rust tests use Node examples as subprocesses (G2 allows Node for tests): `examples/hook-server/server.mjs` started with `node`, the playlist builder through H5. The Node repository path comes from `NODE_ENGINE_DIR`.
 - **DF**: differential scenario (§6.3).
-- **RO**: Rust-only test, used only for (a) the P2 helpers (`jsfmt`, `nodeerr`) against vectors produced by Node, and (b) M1-only temporary behavior that no Node test covers: an enhanced (E-RTMP) packet closes with `protocol_error`; SIGHUP logs at `info` and the process keeps running; each N6 start rejection; (c) from M2: parity checks against the live Node module where the Node tests do not cover an observable output (M2 addendum §4).
+- **RO**: Rust-only test, used only for (a) the P2 helpers (`jsfmt`, `nodeerr`) against vectors produced by Node, and (b) M1-only temporary behavior that no Node test covers: an enhanced (E-RTMP) packet closes with `protocol_error`; SIGHUP logs at `info` and the process keeps running; each N6 start rejection; (c) from M2: parity checks against the live Node module where the Node tests do not cover an observable output (M2 addendum §4); (d) from M3: child-process stdio and leak assertions (M3 addendum PD2, PD3).
 - **NA**: not applicable, with a reason.
 
 ### 6.3 Differential suite (S4)
@@ -114,6 +114,7 @@ The traceability document maps all 68 files. Methods:
   - Batching: metadata batches are flattened into the per-connection message sequence; heartbeats dropped. Event POST batches are flattened into the event sequence per connection; `stalled` / `recovered` are dropped (they depend on replay speed).
   - Passthrough media: no normalization (byte-identical).
 - Determinism gate (T2): Node against Node at 1× and at maximum replay speed must give no difference before any Rust comparison is trusted. If Node-vs-Node differs, the difference is reported to the user (requirements S4 last item). T8 (Node vs Rust) uses maximum speed and 1× for the scenarios whose Node-vs-Node result was identical at both.
+- M3 scenarios and the comparison rules T1–T5 for transcoded scenarios: M3 addendum §4.2 (passthrough gate at 1× and maximum speed; transcoded gate at 1×).
 
 ### 6.4 Comparison (requirements §7)
 

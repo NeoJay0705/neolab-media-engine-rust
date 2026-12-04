@@ -15,14 +15,14 @@ Golden-hash checks inside RT files are dropped (requirements F2) and covered by 
 | audio-source.test.ts | 18 | M3 | RT | Opus/FLAC/AC-3 |
 | bearer.test.ts | 2 | M1 | RT | multi-value secrets |
 | chunk.test.ts | 19 | M1 | RT | |
-| codec-config.test.ts | 26 | M1 part, M3 rest | RT | M1 cases: the H.264 entries of the loops at lines 91 and 126; lines 104, 139 (H.264 input), 314, 417. Rest (HEVC, AV1, E-RTMP Metadata packets) M3 |
+| codec-config.test.ts | 26 | M1 part, M3 rest | RT | M1 cases: the H.264 entries of the loops at lines 91 and 126; lines 104, 139 (H.264 input), 314, 417. Rest (HEVC, AV1, E-RTMP Metadata packets) M3 M3: the golden hashes of lines 139, 190, 385, 400 are covered by the RO bare-pipeline parity (M3 addendum §4) |
 | config.test.ts | 53 | M1 | RT | full schema in M1 |
 | cutter.test.ts | 14 | M1 | RT | |
 | ertmp-connect.test.ts | 5 | M1 part, M3 rest | RT | M1 cases: lines 29, 54, 59, 76 (`_result` is identical in M1, design §5); line 46 (`encoder` cpu/gpu) M3 |
-| ertmp-parse.test.ts | 34 | M3 | RT | |
+| ertmp-parse.test.ts | 34 | M3 | RT | the golden hashes of lines 244, 269 are covered by the RO bare-pipeline parity (M3 addendum §4) |
 | events.test.ts | 13 | M1 | RT | |
 | golden-replay.test.ts | 1 | M1 | DF | the ingest-compat plan is a DF scenario; the hash is NA (F2) |
-| hls-e2e.test.ts | 8 | M1 | DF | all checks are externally observable; its flows are DF scenarios (design §6.3), so `helpers/e2e.ts` is not translated |
+| hls-e2e.test.ts | 8 | M1 | DF | all checks are externally observable; its flows are DF scenarios (design §6.3), so `helpers/e2e.ts` is not translated; from M3 `startFull` of `helpers/e2e.ts` is translated for multitrack and transcode-capacity (M3-T2) |
 | hls-http.test.ts | 32 | M1 | RT | fake clock into the store |
 | log.test.ts | 6 | M1 | RT | |
 | main.test.ts | 4 | M1 | BB | |
@@ -86,9 +86,9 @@ Totals: 68 files, 797 cases (inventory of 2026-12-04). M1: 46 files fully or par
 | Test | Why |
 |---|---|
 | `jsfmt`, `nodeerr` against Node-produced vectors | design P2 |
-| enhanced (E-RTMP) packet → `protocol_error` | M1-only behavior (requirements §6), no Node test |
+| enhanced (E-RTMP) packet → `protocol_error` | M1-only behavior (requirements §6), no Node test; removed in M3 (M3-T1) |
 | SIGHUP → `info` log, process keeps running | M1-only behavior, no Node test; removed in M2 (reload) |
-| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test; the `proxyProtocol` rejections are removed in M2 |
+| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test; the `proxyProtocol` rejections are removed in M2, the `transcode.encoder` one in M3 (M3-T3) |
 
 M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
 
@@ -100,6 +100,15 @@ M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
 | header timer cleanup (`tests/handshake_timers.rs`) | leaked timers are invisible to Node tests |
 | `tests/main_proxy.rs` (release binary) | PROXY path, TLS over the prefixed stream and `close()` with pending sockets in the binary; no BB file exists in Node |
 
+M3 (addendum `docs/20261205-0030_rust-port_M3-design.md` §4):
+
+| Test | Why |
+|---|---|
+| parser parity with the live Node modules (`flv` E-RTMP, `hevc`, `av1`, `srcaudio`; seeded mutations) | byte-level edges outside the RT cases |
+| bare-pipeline event parity with the live Node pipeline (hvc1 / av01 fixtures, `ertmp-parse:269` stream, multitrack edge sequences) | replaces the 6 dropped golden hashes of codec-config and ertmp-parse |
+| `mkv` bytes and `command` arguments equal to the live Node modules | FFmpeg contract (requirements S2) |
+| child-process stdio and leak assertions in the transcode-session rig | socketpair FDs, blocking child ends, no extra FD, no zombie, no active timer (design §6.2 RO (d)) |
+
 ## 3. Node requirements
 
 | Requirement | Milestone | Verified by |
@@ -110,14 +119,14 @@ M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
 | R3.7, R3.8 limits | M1 | RT rtmp-limits; BB p5-process |
 | R3.9 PROXY | M2 | RT proxy, rtmp-proxy (no BB case exists in Node); RO parser parity, `main_proxy` |
 | R3.10–R3.16 ingest compatibility | M1 | RT timeline, media-timeline-pipeline, media-aac, media-timing, rtmp-protocol; BB e2e/ingest-compat; DF |
-| R3.17–R3.20 E-RTMP | M1: connect `_result` (RT ertmp-connect, 4 cases), enhanced packets → `protocol_error` (RO); M3: full | M3: RT ertmp-*, multitrack, audio-source; BB e2e/ertmp-e2e |
-| R3.21 HDR | M1 (H.264), M3 (HEVC, AV1, E-RTMP Metadata) | RT codec-config; DF |
+| R3.17–R3.20 E-RTMP | M1: connect `_result` (RT ertmp-connect, 4 cases), enhanced packets → `protocol_error` (RO); M3: full | M3: RT ertmp-*, multitrack, audio-source; BB e2e/ertmp-e2e; RO parser and pipeline parity; DF (M3 passthrough) |
+| R3.21 HDR | M1 (H.264), M3 (HEVC, AV1, E-RTMP Metadata) | RT codec-config; DF (M3: HDR HEVC / AV1 / `colorInfo` close scenario) |
 | R4.1–R4.7 admission, backend | M1 | RT admission, transcode-plan; BB p2-backend, p2-process |
-| R4.8 transcoding capacity | M1: T1 with capacity 0; M3: full | M1: RT transcode-capacity (2 cases); M3: RT transcode-capacity |
+| R4.8 transcoding capacity | M1: T1 with capacity 0; M3: full | M1: RT transcode-capacity (2 cases); M3: RT transcode-capacity; BB transcode-process |
 | R4.9 `record` | M1: rejected without storage; M4: full | M1: BB recording-process (line 95); M4: BB recording-process |
 | R5.1–R5.4, R5.7, R5.8 LL-HLS output | M1 | RT cutter, scheduler, hls-http, media-pipeline, store-observer; DF |
 | R5.5, R5.6 Shield credential, HTTP TLS | M1 | BB p2-tls; RT bearer |
-| R5.9–R5.15 renditions, transcoding | M1: source rendition, `master.m3u8`, plan; M3: full | M1: RT renditions-http, metadata-v2, transcode-plan; M3: RT rendition, transcode-*; BB transcode-process, e2e/transcode-e2e |
+| R5.9–R5.15 renditions, transcoding | M1: source rendition, `master.m3u8`, plan; M3: full | M1: RT renditions-http, metadata-v2, transcode-plan; M3: RT rendition, transcode-*; BB transcode-process, e2e/transcode-e2e; RO mkv / command parity, session stdio / leak; DF (M3 transcoded, rules T1–T5); R5.13: M3 load runs (gpu, cpu) |
 | R5.16–R5.19 recording | M4 | RT recorder, recording-*; BB recording-process, e2e/recording-vod |
 | R6.1–R6.3 events | M1 (M3: `limit_exceeded` at T2) | RT events, rtmp-lifecycle; BB p2-process; DF |
 | R7.1–R7.8 metadata | M1 (M3: transcoded renditions and gaps produced; M4: recording messages) | RT metadata-*, p5-output; BB p3-process, e2e/metadata-builder V1; DF. M4: RT recording-hub |
@@ -127,5 +136,5 @@ M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
 | R10.1, R10.4, R10.7 metrics, logs | M1 (minus D1) | BB metrics-process, p5-process; RT metrics-registry, log |
 | R10.6 operational metrics | M1 (M2: reload metric; M3: transcoding values; M4: recording values) | M1: BB p5-process, recording-process (line 221). Later: BB p7-reload, transcode-process, recording-process |
 | R10.2, R10.3, R10.5 load tools, measurement | M1 | Node load tool with design H3; requirements §7 report |
-| R10.8 transcoding measurement | M3 | Node transcoding load tool (H3 extension in M3) |
+| R10.8 transcoding measurement | M3 | Node transcoding load tool (`ENGINE_BIN`; text line names the engine CPU instead of ELU, M3-T0b) |
 | R15.1–R15.6 packaging, CI | M5 | BB e2e/container; CI run |

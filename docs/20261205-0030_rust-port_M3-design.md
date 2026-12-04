@@ -1,6 +1,6 @@
 # rust-port — M3 design addendum (E-RTMP, HEVC/AV1, non-AAC audio, multitrack, ABR, FFmpeg transcoding)
 
-Status: DECIDED round 4 (2026-12-05): no open question; the user delegated every choice except requirement conflicts and cost, and none remains (M3-C1 accepted by the user; M3-C2 decided, §0.2). Waiting for the user's go to start implementation.
+Status: CONFIRMED (user go, 2026-12-05; round 4: the user delegated every choice except requirement conflicts and cost, none remains; M3-C1 accepted by the user, M3-C2 decided, §0.2).
 History: round 1 asked Q1–Q3. Round 2: the user delegated every choice except requirement conflicts and cost; Q1–Q2 decided, M3-C1 accepted by the user. Round 3 applies the read-only review by review-agent-fable (findings F-01–F-21, all accepted after checking, §7). Round 4: M3-C2 re-checked against S4 and decided (not a deviation).
 Base: requirements `docs/20261204-1158_rust-port_requirements.md` §6 M3 (CONFIRMED; M3 adds no requirement); design `docs/20261204-1255_rust-port_design.md` (P1–P7, N1–N6, R4 apply unchanged); traceability `docs/20261204-1255_rust-port_traceability.md`; M2 addendum `docs/20261204-2135_rust-port_M2-design.md`.
 `node:` paths are relative to the Node engine repository at tag `v0.1.0`. The Node behavior is Node phase P9 (`node:docs/media-engine-core_P9-abr-ertmp_design.md`, cited as "P9 Dn") plus the P11 start check (`node:src/transcode/probe.ts:9-13`).

@@ -1,6 +1,6 @@
 # rust-port — M3 tasks
 
-Status: PROPOSED (2026-12-05), reviewed with the addendum (review-agent-fable round 1, objective 5). Starts on the user's go.
+Status: IN PROGRESS (go by the user, 2026-12-05). Reviewed with the addendum (review-agent-fable round 1, objective 5).
 
 Design: `docs/20261205-0030_rust-port_M3-design.md` (sections cited as "addendum §n"). Shared design, traceability and M1/M2 rules as in `docs/20261204-1255_rust-port_M1-tasks.md` and `docs/20261204-2220_rust-port_M2-tasks.md`. "Node repo" = the Node engine repository, branch `rust-port-harness` from `v0.1.0`.
 
