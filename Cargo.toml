@@ -1,0 +1,26 @@
+[package]
+name = "neolab-media-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Live media engine (Rust port of the Node.js engine): RTMP/RTMPS ingest, LL-HLS output"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "neolab_media_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neolab-media-engine"
+path = "src/main.rs"
+
+[dependencies]
+# preserve_order: object keys keep the file order (the order of "unknown key" problems and of log fields follows JS property order).
+# arbitrary_precision: numbers keep their text, so 1e999 reads as Infinity like JSON.parse, not as a syntax error.
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3

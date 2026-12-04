@@ -1,0 +1,87 @@
+{
+  "nodeId": "node-1",
+  "rtmp": {
+    "host": "0.0.0.0",
+    "port": 1935,
+    "idleTimeoutMs": 10000,
+    "startupTimeoutMs": 15000,
+    "noMediaTimeoutMs": 10000,
+    "maxMessageBytes": 8388608,
+    "stallTimeoutMs": 5000,
+    "maxConnectionDurationMs": 172800000,
+    "maxConnections": 1000,
+    "maxIngestBitrate": 20000000,
+    "ingestBitrateWindowSec": 10,
+    "proxyProtocol": false,
+    "timestampToleranceMs": 100,
+    "timestampJumpMs": 5000
+  },
+  "hook": {
+    "url": "http://127.0.0.1:3000/hook",
+    "secret": "change-me",
+    "timeoutMs": 3000,
+    "maxConcurrent": 100
+  },
+  "http": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "hls": {
+    "partTargetMs": 500,
+    "segmentTargetMs": 2000,
+    "maxSegmentDurationSec": 12,
+    "extraWindowSegments": 0,
+    "retentionMs": 60000
+  },
+  "control": {
+    "host": "0.0.0.0",
+    "port": 8090,
+    "secret": "change-me"
+  },
+  "metadata": {
+    "secret": "change-me",
+    "batchMaxMessages": 100,
+    "batchMaxWaitMs": 1,
+    "noProgressTimeoutMs": 30000,
+    "heartbeatIntervalMs": 5000
+  },
+  "events": {
+    "url": "http://127.0.0.1:3000/events",
+    "timeoutMs": 3000,
+    "bufferSize": 10000
+  },
+  "advertise": {
+    "mediaUrl": "http://127.0.0.1:8080",
+    "controlUrl": "http://127.0.0.1:8090"
+  },
+  "shutdown": {
+    "flushTimeoutMs": 5000,
+    "recordingFlushTimeoutMs": 10000
+  },
+  "metrics": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 9464
+  },
+  "log": {
+    "level": "info"
+  },
+  "transcode": {
+    "encoder": "none",
+    "ffmpegPath": "ffmpeg",
+    "maxEncoders": 0,
+    "compatBitrateKbps": 6000,
+    "audioBitrateKbps": 128,
+    "stallTimeoutMs": 3000,
+    "maxInputBufferMs": 2000,
+    "restartMaxDelayMs": 30000,
+    "gpuProbeIntervalMs": 30000
+  },
+  "recording": {
+    "maxBufferBytes": 1073741824,
+    "maxConcurrentUploads": 64,
+    "retryTimeoutMs": 60000,
+    "requestTimeoutMs": 15000,
+    "indexIntervalMs": 60000
+  }
+}
