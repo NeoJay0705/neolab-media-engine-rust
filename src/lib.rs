@@ -8,6 +8,7 @@ pub mod evloop;
 pub mod identity;
 pub mod jsfmt;
 pub mod log;
+pub mod media;
 pub mod netsock;
 pub mod nodeerr;
 pub mod reload;

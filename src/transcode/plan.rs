@@ -2,13 +2,7 @@
 
 use super::types::LadderEntry;
 
-/// Video codecs of the source: `node:src/media/avc.ts:4` (`VideoCodec`). Moves to `media::avc` with T5, which re-exports it here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoCodec {
-    Avc1,
-    Hvc1,
-    Av01,
-}
+pub use crate::media::avc::VideoCodec;
 
 /// Source audio codecs (P9 D18). Only `aac` parses until T8 adds the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

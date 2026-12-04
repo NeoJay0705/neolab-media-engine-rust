@@ -1,10 +1,13 @@
 //! Shared test helpers (one module tree). Port of the Node helpers the tests need: `test/helpers/harness.ts`
 //! (`startStubHook` here, the rest in `harness`), `test/helpers/rtmp-client.ts` (`rtmp_client`), and the Node example hook
-//! server run as a subprocess (`hook_server`).
+//! server run as a subprocess (`hook_server`). T5a adds `media` (`test/helpers/media.ts`: `readFlv`, `ffmpegFlv`) and `node` (one
+//! `node` subprocess that runs the Node engine's built modules for the Rust-only comparison tests).
 #![allow(dead_code)]
 
 pub mod harness;
 pub mod hook_server;
+pub mod media;
+pub mod node;
 pub mod rtmp_client;
 
 use std::cell::RefCell;
