@@ -1,13 +1,13 @@
 //! Port of the CLI and exit-code part of `node:src/main.ts` (`configPathFromArgv`, the bottom block, the
-//! `run().catch` stderr form). Temporary until T7 wires the engine.
+//! `run().catch` stderr form). The engine itself is `neolab_media_engine::engine::run`.
+//!
+//! One engine thread (design N1): a tokio `current_thread` runtime and a `LocalSet`.
 
 use std::io::Write;
 use std::process::exit;
 
 use neolab_media_engine::config::load_config_for_start;
-use neolab_media_engine::identity::new_boot_id;
-use neolab_media_engine::log::create_logger;
-use serde_json::json;
+use neolab_media_engine::engine;
 
 fn config_path_from_argv(argv: &[String]) -> Option<&str> {
     let i = argv.iter().position(|a| a == "--config")?;
@@ -38,16 +38,24 @@ fn main() {
             exit(1);
         }
     };
-    // TODO(T7): replace everything below with the engine start (`run(config, path)`).
-    let logger = create_logger(None, None, Some(config.log.level));
-    let boot_id = new_boot_id();
-    logger.info(
-        "engine starting",
-        &[
-            ("nodeId", json!(config.node_id)),
-            ("bootId", json!(boot_id)),
-        ],
-    );
-    stderr_line("error: engine not implemented yet (T7)\n");
-    exit(1);
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            stderr_line(&format!("error: {e}\n"));
+            exit(1);
+        }
+    };
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // `run(config, path).catch(...)`: a failure prints `error: <message>` and exits 1.
+        if let Err(e) = engine::run(config, path).await {
+            stderr_line(&format!("error: {e}\n"));
+            exit(1);
+        }
+        // The listeners and the signal handlers keep the engine alive; `closing` exits the process.
+        std::future::pending::<()>().await;
+    });
 }

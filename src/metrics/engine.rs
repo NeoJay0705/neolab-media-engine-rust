@@ -4,8 +4,8 @@
 //! Deviations (requirements D1): `engine_event_loop_active_seconds_total`, `engine_event_loop_idle_seconds_total`
 //! and the `engine_memory_bytes` types `heap_used`, `heap_total`, `external`, `array_buffers` are not exported (they
 //! describe the V8 runtime); `engine_memory_bytes{type="rss"}` is the resident set size (`VmRSS`), and
-//! `engine_process_cpu_seconds_total` is user + system CPU time of the process from `/proc/self/stat` (Node:
-//! `process.cpuUsage()`, `getrusage`; the clock-tick granularity is 10 ms).
+//! `engine_process_cpu_seconds_total` is user + system CPU time of the process from `getrusage(RUSAGE_SELF)`, as Node's
+//! `process.cpuUsage()` (a `/proc/self/stat` read has a 10 ms tick that a short BB scrape interval does not see).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -96,18 +96,17 @@ fn rss_bytes() -> f64 {
         .map_or(0.0, |kb| kb * 1024.0)
 }
 
-/// `(user + system) / 1e6` of `process.cpuUsage()`, from `/proc/self/stat` (utime, stime in clock ticks of 1/100 s).
+/// `(user + system) / 1e6` of `process.cpuUsage()`: `getrusage(RUSAGE_SELF)` (all threads, microsecond resolution).
 fn cpu_seconds() -> f64 {
-    let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+    let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` only writes a `rusage` through the pointer, which points to a zeroed, properly aligned value.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, u.as_mut_ptr()) } != 0 {
         return 0.0;
-    };
-    // The command name may contain spaces and parentheses: fields start after the last ')'.
-    let Some(rest) = s.rsplit_once(')').map(|(_, r)| r) else {
-        return 0.0;
-    };
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let tick = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    (tick(11) + tick(12)) / 100.0 // utime, stime = fields 14, 15 of the line; f[0] is field 3
+    }
+    // SAFETY: the call succeeded and filled the structure (it was zero-initialised anyway).
+    let u = unsafe { u.assume_init() };
+    let micros = |t: libc::timeval| t.tv_sec as f64 * 1e6 + t.tv_usec as f64;
+    (micros(u.ru_utime) + micros(u.ru_stime)) / 1e6
 }
 
 const DRAIN_MODES: [&str; 3] = ["none", "api", "signal"];

@@ -523,9 +523,17 @@ impl RtmpServer {
 
     /// Binds plain RTMP and, with `config.rtmps`, RTMPS.
     pub async fn listen(&self) -> io::Result<Listening> {
+        self.listen_labeled().await.map_err(|(_, e)| e)
+    }
+
+    /// `listen()` whose error says which listener failed (`true`: the RTMPS one), so that the caller can name its host and
+    /// port in the Node error text (`node:src/rtmp/server.ts:241-279`, one `listenOn` per listener).
+    pub async fn listen_labeled(&self) -> Result<Listening, (bool, io::Error)> {
         let cfg = &self.inner.config;
-        let l = TcpListener::bind((cfg.rtmp.host.as_str(), cfg.rtmp.port)).await?;
-        let port = l.local_addr()?.port();
+        let l = TcpListener::bind((cfg.rtmp.host.as_str(), cfg.rtmp.port))
+            .await
+            .map_err(|e| (false, e))?;
+        let port = l.local_addr().map_err(|e| (false, e))?.port();
         self.inner.spawn_listener(l, false);
         let Some(rtmps) = &cfg.rtmps else {
             return Ok(Listening {
@@ -533,8 +541,10 @@ impl RtmpServer {
                 tls_port: None,
             });
         };
-        let l = TcpListener::bind((rtmps.host.as_str(), rtmps.port)).await?;
-        let tls_port = l.local_addr()?.port();
+        let l = TcpListener::bind((rtmps.host.as_str(), rtmps.port))
+            .await
+            .map_err(|e| (true, e))?;
+        let tls_port = l.local_addr().map_err(|e| (true, e))?.port();
         self.inner.spawn_listener(l, true);
         Ok(Listening {
             port,

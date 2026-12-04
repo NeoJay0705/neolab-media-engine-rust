@@ -34,6 +34,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["ring",
 webpki-roots = "1"
 hmac = "0.12"
 sha2 = "0.10"
+libc = "0.2"
 
 [dev-dependencies]
 hyper = { version = "1", features = ["server", "http1", "client"] }

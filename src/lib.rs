@@ -5,6 +5,7 @@
 pub mod admission;
 pub mod config;
 pub mod control;
+pub mod engine;
 pub mod events;
 pub mod evloop;
 pub mod hls;

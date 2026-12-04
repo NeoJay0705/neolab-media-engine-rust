@@ -37,4 +37,5 @@ Not in M1: the operations and metadata-protocol documents (G2) are added in M5, 
 | T5a | Accepted: 61 cases translated (84 fns), M1 flv rule tested, 16,551 flv/avc/aac and 489 fmp4 comparisons equal to Node | `84673ae` |
 | T5b | Accepted: 102 cases translated; pipeline parity with Node 106 runs / 3,495 events equal. `media-parse.test.ts:44` expects `unsupported_video_codec` (M1 flv rule) instead of `malformed_tag` until M3 | `0914944` |
 | T6 | Accepted: 61 cases translated, 5× stable; hls store/playlist parity 850,938 comparisons and HTTP parity 291 raw requests equal to Node; own HTTP/1.1 server (design R5) | `e93fd6d` |
-| T7a | Accepted: 65 cases translated (68 fns), 5× stable; metrics 2,016 lines, metadata 1,349 comparisons, control 87 requests equal to Node | (this commit) |
+| T7a | Accepted: 65 cases translated (68 fns), 5× stable; metrics 2,016 lines, metadata 1,349 comparisons, control 87 requests equal to Node | `5292169` |
+| T7b | Accepted: BB 3a (7 files, 38 tests), recording-process lines 95 and 221, e2e ingest-compat and metadata-builder V1 pass 4× with the Rust release binary; RO SIGHUP and start tests; stderr equal to Node for TLS and listen failures; 1 engine thread (+1 tokio blocking thread only for hostname resolution) | (this commit) |
