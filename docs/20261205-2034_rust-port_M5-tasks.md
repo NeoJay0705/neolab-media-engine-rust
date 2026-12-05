@@ -1,6 +1,6 @@
 # rust-port — M5 tasks
 
-Status: CONFIRMED by the user on 2026-12-05 together with the design (round 2). Reviewed together with the design by review-agent-fable (design §7). T1–T5 done; T6 (review) next.
+Status: CONFIRMED by the user on 2026-12-05 together with the design (round 2). Reviewed together with the design by review-agent-fable (design §7). T1–T6 done; T7 (tag) next.
 
 Design: `docs/20261205-1955_rust-port_M5-design.md` (cited as "M5-Dn", "Vn"). Requirements: `docs/20261205-1755_rust-port_M5-requirements.md` (cited as "M5 req"). "Node repo" = the Node engine repository, branch `rust-port-harness`.
 
@@ -25,3 +25,4 @@ Rules: code and tests by subagents, documents, pushes and the token by the main 
 | M5-T3 | pushes only | Node `rust-port-harness` and this repository's `main` pushed (SSH `pushurl`) after the push check. V2: `ci` run 47521023870 on `dac1221` `success` in 7 min; toolchain 1.98.1; `cargo test` 932 passed, 1 ignored; BB 10 files, 54 passed, 1 skipped with `skipping NVENC GPU test: no usable h264_nvenc encoder`; image built; no Node.js. V3: `e2e` run 47521057243 (started with the token) on `dac1221` `success` in 7 min: 6 files, 20 passed, 1 skipped (the container GPU case, by name); `recording_s3` 1 passed |
 | M5-T4 | `661ae99` | V4: every diff hunk against the Node sources maps to M5-D11 (a)–(d); one added correctness qualifier: the PRISM device test was done on the Node engine. Traceability rows updated. Not pushed yet |
 | M5-T5 | — (runs only) | On Rust `661ae99` (code = `dac1221`), Node `79cc9a9`: `cargo test` 932 passed, 1 ignored; BB process 10 files, 55 passed, 0 skipped; BB e2e 6 files, 21 passed, 0 skipped (image `ca465fe5e3aa`, built from unchanged inputs); `recording_s3` 1 passed; DF speed 1 S1–S20 identical (20/20); DF B at max S1–S9, S11–S14, S19, S20 identical (15/15; S10 real-time only). Pin SHA and toolchain versions agree. Logs checked by the main agent |
+| M5-T6 | this commit | review-agent-neon (implementation and documents against the requirements and the design): no blocker or major finding. N-01 (minor, accepted after checking `node:test/e2e/container.test.ts:9,177-188`): operations §13 now says that `ENGINE_BIN` is only the switch for the `/app` check in the container test. Document-only change, so V3 is not re-run (M5 req P7 (6)) |
