@@ -377,10 +377,33 @@ async fn driver(notify: Rc<Notify>, guard: DriverGuard) {
     }
 }
 
-/// `AbortSignal` (the part the engine uses): can be aborted once, wakes everything waiting on it.
+/// Why a signal was aborted: the `name` and `message` of `signal.reason` (a `DOMException` or an `Error`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbortReason {
+    pub name: String,
+    pub message: String,
+}
+
+struct SignalInner {
+    tx: tokio::sync::watch::Sender<bool>,
+    reason: RefCell<Option<AbortReason>>,
+    /// The task of `AbortSignal::timeout`; stopped when the signal is aborted or dropped.
+    timer: RefCell<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for SignalInner {
+    fn drop(&mut self) {
+        if let Some(t) = self.timer.get_mut().take() {
+            t.abort();
+        }
+    }
+}
+
+/// `AbortSignal` (the part the engine uses): can be aborted once, wakes everything waiting on it. The first abort fixes
+/// the reason (`signal.reason`); later aborts change nothing.
 #[derive(Clone)]
 pub struct AbortSignal {
-    tx: Rc<tokio::sync::watch::Sender<bool>>,
+    inner: Rc<SignalInner>,
 }
 
 impl Default for AbortSignal {
@@ -392,22 +415,74 @@ impl Default for AbortSignal {
 impl AbortSignal {
     pub fn new() -> AbortSignal {
         AbortSignal {
-            tx: Rc::new(tokio::sync::watch::channel(false).0),
+            inner: Rc::new(SignalInner {
+                tx: tokio::sync::watch::channel(false).0,
+                reason: RefCell::new(None),
+                timer: RefCell::new(None),
+            }),
         }
     }
 
-    /// `AbortController.abort()`. Idempotent.
+    fn abort_reason(&self, name: &str, message: &str) {
+        if self.is_aborted() {
+            return;
+        }
+        *self.inner.reason.borrow_mut() = Some(AbortReason {
+            name: name.to_string(),
+            message: message.to_string(),
+        });
+        if let Some(t) = self.inner.timer.borrow_mut().take() {
+            t.abort();
+        }
+        self.inner.tx.send_replace(true);
+    }
+
+    /// `AbortController.abort()` without a reason: the reason is the `AbortError` `DOMException`. Idempotent.
     pub fn abort(&self) {
-        self.tx.send_replace(true);
+        self.abort_reason("AbortError", "This operation was aborted");
+    }
+
+    /// `AbortController.abort(new Error(reason))`: the reason is an `Error` with this message. Idempotent.
+    pub fn abort_with(&self, reason: &str) {
+        self.abort_reason("Error", reason);
+    }
+
+    /// `AbortSignal.timeout(ms)`: aborts after `ms` with the `TimeoutError` `DOMException`. Needs a `LocalSet`. The timer
+    /// is not an `evloop` timer (Node's is not visible to the program either) and ends with the last clone of the signal.
+    pub fn timeout(ms: u64) -> AbortSignal {
+        let s = AbortSignal::new();
+        let weak = Rc::downgrade(&s.inner);
+        let task = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            if let Some(inner) = weak.upgrade() {
+                let s = AbortSignal { inner };
+                s.abort_reason("TimeoutError", "The operation was aborted due to timeout");
+            }
+        });
+        *s.inner.timer.borrow_mut() = Some(task.abort_handle());
+        s
     }
 
     pub fn is_aborted(&self) -> bool {
-        *self.tx.borrow()
+        *self.inner.tx.borrow()
+    }
+
+    /// `signal.reason`: `None` while not aborted.
+    pub fn reason(&self) -> Option<AbortReason> {
+        self.inner.reason.borrow().clone()
+    }
+
+    /// `signal.throwIfAborted()`: the reason as the error once aborted.
+    pub fn throw_if_aborted(&self) -> Result<(), AbortReason> {
+        match self.reason() {
+            Some(r) => Err(r),
+            None => Ok(()),
+        }
     }
 
     /// Completes once the signal is aborted (at once when it already is).
     pub async fn aborted(&self) {
-        let mut rx = self.tx.subscribe();
+        let mut rx = self.inner.tx.subscribe();
         let _ = rx.wait_for(|v| *v).await;
     }
 }

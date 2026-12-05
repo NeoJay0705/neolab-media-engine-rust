@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod netsock;
 pub mod nodeerr;
 pub mod nodenet;
+pub mod recording;
 pub mod reload;
 pub mod rtmp;
 pub mod tls;

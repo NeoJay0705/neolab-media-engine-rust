@@ -360,3 +360,42 @@ async fn abort_signal_wakes_waiters_and_is_sticky() {
         s.aborted().await; // already aborted: completes at once
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn abort_signal_reason_abort_with_and_timeout() {
+    local!(async {
+        // abort(): the AbortError DOMException; the first abort fixes the reason
+        let s = AbortSignal::new();
+        assert_eq!(s.reason(), None);
+        assert_eq!(s.throw_if_aborted(), Ok(()));
+        s.abort();
+        s.abort_with("later");
+        let r = s.reason().unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.message.as_str()),
+            ("AbortError", "This operation was aborted")
+        );
+        assert_eq!(s.throw_if_aborted(), Err(r));
+        // abort(new Error("stop"))
+        let s = AbortSignal::new();
+        s.abort_with("stop");
+        let r = s.reason().unwrap();
+        assert_eq!((r.name.as_str(), r.message.as_str()), ("Error", "stop"));
+        // AbortSignal.timeout(ms): TimeoutError after ms
+        let t = AbortSignal::timeout(150);
+        sleep(ms(149)).await;
+        assert!(!t.is_aborted());
+        t.aborted().await;
+        let r = t.reason().unwrap();
+        assert_eq!(r.name, "TimeoutError");
+        assert_eq!(r.message, "The operation was aborted due to timeout");
+        // an explicit abort before the timeout keeps its reason
+        let t = AbortSignal::timeout(50);
+        t.abort_with("x");
+        sleep(ms(100)).await;
+        assert_eq!(t.reason().unwrap().name, "Error");
+        // a dropped timeout signal leaves no timer task behind (the clock may jump past it without effect)
+        drop(AbortSignal::timeout(10));
+        sleep(ms(20)).await;
+    });
+}

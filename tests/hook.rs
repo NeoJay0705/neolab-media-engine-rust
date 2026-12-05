@@ -183,6 +183,56 @@ async fn an_invalid_json_answer_gives_hook_invalid() {
     .await;
 }
 
+// RT: the `record` bodies of `test/recording-process.test.ts:74-92` ("hook `record` field (D2)": "is passed through when boolean,
+// absent means false, non-boolean is hook_invalid"): the six hook answers and Node's expected results, in Node's order.
+#[tokio::test]
+async fn the_record_field_is_passed_through_when_boolean_absent_means_false_non_boolean_is_hook_invalid()
+ {
+    in_local(async {
+        let allowed = |record: bool| HookResult::Allowed {
+            stream_id: "s1".into(),
+            transcode: vec![],
+            record,
+        };
+        let cases: [(&str, HookResult); 6] = [
+            (
+                r#"{"allow":true,"streamId":"s1","record":true}"#,
+                allowed(true),
+            ),
+            (
+                r#"{"allow":true,"streamId":"s1","record":false}"#,
+                allowed(false),
+            ),
+            (r#"{"allow":true,"streamId":"s1"}"#, allowed(false)),
+            (
+                r#"{"allow":true,"streamId":"s1","record":"yes"}"#,
+                denied(HookDenyDetail::HookInvalid),
+            ),
+            (
+                r#"{"allow":true,"streamId":"s1","record":1}"#,
+                denied(HookDenyDetail::HookInvalid),
+            ),
+            (
+                r#"{"allow":true,"streamId":"s1","record":null}"#,
+                denied(HookDenyDetail::HookInvalid),
+            ),
+        ];
+        let mut results = Vec::new();
+        for (body, _) in &cases {
+            let body = *body;
+            let s = start_stub_hook(move |_| {
+                StubReply::status(200, &[("Content-Type", "application/json")], body)
+            })
+            .await;
+            results.push(call(&s, 2000).await);
+            s.close();
+        }
+        let expected: Vec<HookResult> = cases.iter().map(|(_, r)| r.clone()).collect();
+        assert_eq!(results, expected);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn allow_false_gives_hook_denied_and_a_bom_is_stripped() {
     in_local(async {

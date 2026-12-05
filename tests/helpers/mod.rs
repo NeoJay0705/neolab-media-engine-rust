@@ -25,6 +25,7 @@ pub mod prom;
 pub mod proxy;
 pub mod renditions;
 pub mod rtmp_client;
+pub mod s3_server;
 pub mod transcode_media;
 pub mod transcoded_audio_rig;
 pub mod transcoder_rig;
