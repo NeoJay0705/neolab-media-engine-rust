@@ -1,6 +1,5 @@
 //! Translation of `test/ertmp-connect.test.ts` (Node engine v0.1.0): E-RTMP signalling on `connect` and in the `_result`
-//! (design P9 §6, D6, R3.20). Translated: lines 29, 54, 59 and 76. Not translated (task scope, 4 of 5): line 46, "with
-//! transcode.encoder cpu or gpu the _result adds Opus, fLaC and ac-3 …" (it needs the transcoding encoders, a later task).
+//! (design P9 §6, D6, R3.20). All 5 cases are translated: lines 29, 46 (M3-T3: encoder cpu / gpu), 54, 59 and 76.
 
 mod helpers;
 
@@ -128,6 +127,31 @@ async fn a_plain_legacy_connect_result_keeps_fms_ver_capabilities_status_and_add
         };
         assert_eq!(a.keys(), ["mp4a"]);
         c.finish().await;
+    })
+    .await;
+}
+
+/// `with transcode.encoder cpu or gpu the _result adds Opus, fLaC and ac-3 as CanDecode (1); mp4a stays CanForward (4); the video map is unchanged (D6, R3.18)` (ertmp-connect.test.ts:46)
+#[tokio::test]
+async fn with_transcode_encoder_cpu_or_gpu_the_result_adds_opus_f_lac_and_ac_3_as_can_decode_1_mp4a_stays_can_forward_4_the_video_map_is_unchanged_d6_r3_18()
+ {
+    run(5000, async {
+        for encoder in ["cpu", "gpu"] {
+            let e = connect_with_config(json!({ "encoder": encoder, "maxEncoders": 1 })).await;
+            assert_match_object(
+                &amf_to_json(caps(&e.result)),
+                json!({
+                    "capsEx": 6,
+                    "videoFourCcInfoMap": { "avc1": 4, "hvc1": 4, "av01": 4 },
+                    "audioFourCcInfoMap": { "mp4a": 4, "Opus": 1, "fLaC": 1, "ac-3": 1 },
+                }),
+            );
+            assert_eq!(
+                sorted_keys(&caps_field(&e.result, "audioFourCcInfoMap")),
+                ["Opus", "ac-3", "fLaC", "mp4a"]
+            );
+            e.finish().await;
+        }
     })
     .await;
 }

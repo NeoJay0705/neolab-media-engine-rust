@@ -1,8 +1,10 @@
-//! Transcoding plan and capacity (design §5: `types`, `capacity`, `plan` in M1; M3-T2: the rest of `types` and the placeholder
-//! factory of `index`; the rest of `index` and the other files are later M3 tasks).
+//! Port of `node:src/transcode/index.ts` (design §5: `types`, `capacity`, `plan` in M1; M3-T2: the rest of `types` and the
+//! placeholder factory; M3-T3: `probe`, `createTranscodeRuntime` and `pipelineTranscode`). The FFmpeg transcoder factory of
+//! `createTranscodeRuntime` and the other files (`mkv`, `flvreader`, `command`, `session`, `transcoder`) are later M3 tasks.
 
 pub mod capacity;
 pub mod plan;
+pub mod probe;
 pub mod types;
 
 use std::rc::Rc;
@@ -10,8 +12,12 @@ use std::rc::Rc;
 use serde_json::json;
 
 use crate::config::{TranscodeConfig, TranscodeEncoder};
+use crate::log::Logger;
+use crate::media::pipeline::PipelineTranscode;
+use crate::rtmp::sink::IngestInfo;
 use capacity::TranscodeCapacity;
 use plan::RenditionRole;
+use probe::{EncoderProbe, ProbeRunner};
 use types::{Transcoder, TranscoderFactory, TranscoderHost};
 
 /// `placeholderTranscoderFactory` (`node:src/transcode/index.ts:17`): used with `transcode.encoder: none` (capacity 0: the
@@ -49,11 +55,74 @@ pub fn placeholder_transcoder_factory() -> TranscoderFactory {
 }
 
 /// The capacity of `createTranscodeRuntime` (`node:src/transcode/index.ts:42`): `encoder: none` has the limit 0 whatever
-/// `maxEncoders` says; otherwise `maxEncoders`. (The probe and the transcoder factory of that function are M3.)
+/// `maxEncoders` says; otherwise `maxEncoders`.
 pub fn create_transcode_capacity(config: &TranscodeConfig) -> Rc<TranscodeCapacity> {
     TranscodeCapacity::new(if config.encoder == TranscodeEncoder::None {
         0
     } else {
         config.max_encoders as usize
+    })
+}
+
+/// The node's transcoding state: capacity (D20), encoder probe (D21) and the transcoder factory (the FFmpeg transcoder,
+/// D15-D19).
+pub struct TranscodeRuntime {
+    pub config: TranscodeConfig,
+    pub capacity: Rc<TranscodeCapacity>,
+    pub probe: EncoderProbe,
+    pub factory: TranscoderFactory,
+}
+
+/// `TranscodeRuntimeOptions`' `hooks`: the §5 metrics (`engine_transcoder_failures_total`, `engine_transcoder_restarts_total`).
+#[derive(Clone)]
+pub struct TranscodeHooks {
+    pub failure: Rc<dyn Fn()>,
+    pub restart: Rc<dyn Fn()>,
+}
+
+#[derive(Default)]
+pub struct TranscodeRuntimeOptions {
+    /// Replaces the transcoder factory (tests).
+    pub factory: Option<TranscoderFactory>,
+    pub runner: Option<ProbeRunner>,
+    /// Handed to the FFmpeg transcoder factory (M3-T4c); the placeholder factory never fails or restarts.
+    pub hooks: Option<TranscodeHooks>,
+}
+
+/// `createTranscodeRuntime(config, logger, opts)`.
+pub fn create_transcode_runtime(
+    config: &TranscodeConfig,
+    logger: &Logger,
+    opts: TranscodeRuntimeOptions,
+) -> TranscodeRuntime {
+    let capacity = create_transcode_capacity(config);
+    let probe = EncoderProbe::new(
+        config.into(),
+        Rc::clone(&capacity),
+        logger.clone(),
+        opts.runner,
+    );
+    // M3-T4c: `createFfmpegTranscoderFactory({ probe, hooks })` for `encoder` cpu / gpu (node:src/transcode/index.ts:44);
+    // until then every encoder uses the placeholder (`opts.hooks` is kept for that factory).
+    let factory = opts.factory.unwrap_or_else(placeholder_transcoder_factory);
+    TranscodeRuntime {
+        config: config.clone(),
+        capacity,
+        probe,
+        factory,
+    }
+}
+
+/// `pipelineTranscode(rt, info)`: the `PipelineDeps.transcode` of a connection (`None` when the connection holds no lease, i.e.
+/// no transcoding support is wired).
+pub fn pipeline_transcode(rt: &TranscodeRuntime, info: &IngestInfo) -> Option<PipelineTranscode> {
+    let t = info.transcode.as_ref()?;
+    Some(PipelineTranscode {
+        connection_id: info.connection_id.clone(),
+        stream_id: info.stream_id.clone(),
+        config: rt.config.clone(),
+        ladder: t.ladder.clone(),
+        lease: Rc::clone(&t.lease),
+        factory: Rc::clone(&rt.factory),
     })
 }

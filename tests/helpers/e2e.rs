@@ -2,10 +2,10 @@
 //! server), `waitAccepted`, `playlistPath`, `waitPlaylist`, `fetchOk`, `writeBuf`. `attr` (a regex helper) and `ffprobe` are
 //! not ported: nothing translated so far uses them (`media::ffprobe_streams` is the ffprobe helper).
 //!
-//! Differences from the Node helper (the Rust port has no transcode runtime beyond the capacity yet, M3-T3 / T4c):
-//! - `Full::transcode` is a [`TranscodeRuntime`] of `capacity` and `factory` (no `probe`, no `runner` option).
-//! - `FullOptions::factory` defaults to the placeholder factory whatever the encoder (only `encoder: none` parses until M3-T3,
-//!   where `createTranscodeRuntime` picks the FFmpeg factory for the others).
+//! Differences from the Node helper:
+//! - `FullOptions::factory` defaults to the placeholder factory whatever the encoder (M3-T4c: `createTranscodeRuntime` then
+//!   picks the FFmpeg factory for `cpu` / `gpu`, as Node does).
+//! - `Full::stop` stops the probe (`transcode.probe.stop()`, as `stop` of the Node helper does).
 //! - `Full::base` is `host:port` (the form `helpers::hls::get` takes), not a URL.
 #![allow(dead_code)]
 
@@ -16,9 +16,7 @@ use neolab_media_engine::control::server::DrainMode;
 use neolab_media_engine::hls::store::HlsStore;
 use neolab_media_engine::http::server::{HttpServer, HttpServerOptions, create_http_server};
 use neolab_media_engine::log::{Logger, create_logger};
-use neolab_media_engine::media::pipeline::{
-    PipelineDeps, PipelineTranscode, create_media_pipeline,
-};
+use neolab_media_engine::media::pipeline::{PipelineDeps, create_media_pipeline};
 use neolab_media_engine::media::rendition::PipelineOutput;
 use neolab_media_engine::metrics::engine::{
     EngineMetricSources, EngineMetrics, TranscodeSource, create_engine_metrics,
@@ -28,22 +26,16 @@ use neolab_media_engine::rtmp::server::{
     create_rtmp_server,
 };
 use neolab_media_engine::rtmp::sink::SinkError;
-use neolab_media_engine::transcode::capacity::TranscodeCapacity;
-use neolab_media_engine::transcode::create_transcode_capacity;
-use neolab_media_engine::transcode::placeholder_transcoder_factory;
+use neolab_media_engine::transcode::probe::ProbeRunner;
 use neolab_media_engine::transcode::types::TranscoderFactory;
+use neolab_media_engine::transcode::{
+    TranscodeRuntime, TranscodeRuntimeOptions, create_transcode_runtime, pipeline_transcode,
+};
 use serde_json::{Value, json};
 
 use super::harness::{Events, HOOK_SECRET, STREAM_KEY, p2_required, recording_observer, wait_for};
 use super::hls::{Res, get};
 use super::hook_server::HookServer;
-
-/// The transcoding state of this engine (`TranscodeRuntime` of `node:src/transcode/index.ts`, without the probe).
-pub struct TranscodeRuntime {
-    pub config: neolab_media_engine::config::TranscodeConfig,
-    pub capacity: Rc<TranscodeCapacity>,
-    pub factory: TranscoderFactory,
-}
 
 pub struct Full {
     pub config: Rc<Config>,
@@ -53,7 +45,7 @@ pub struct Full {
     pub http: HttpServer,
     pub store: HlsStore,
     pub rtmp: RtmpServer,
-    pub transcode: TranscodeRuntime,
+    pub transcode: Rc<TranscodeRuntime>,
     /// Present with `metrics: true`.
     pub metrics: Option<Rc<EngineMetrics>>,
     /// Lifecycle events (ready, closed, ...) in order.
@@ -75,6 +67,8 @@ pub struct FullOptions {
     pub transcode: Option<Value>,
     /// The transcoder factory (default: the placeholder).
     pub factory: Option<TranscoderFactory>,
+    /// Replaces the encoder probe runner.
+    pub runner: Option<ProbeRunner>,
     /// Creates the engine metrics (capacity gauges, admissions, closes).
     pub metrics: bool,
 }
@@ -138,11 +132,15 @@ pub async fn start_full(o: FullOptions) -> Full {
         h1: None,
     })
     .unwrap_or_else(|e| panic!("http server: {e}"));
-    let transcode = TranscodeRuntime {
-        config: config.transcode.clone(),
-        capacity: create_transcode_capacity(&config.transcode),
-        factory: o.factory.unwrap_or_else(placeholder_transcoder_factory),
-    };
+    let transcode = Rc::new(create_transcode_runtime(
+        &config.transcode,
+        &logger,
+        TranscodeRuntimeOptions {
+            factory: o.factory,
+            runner: o.runner,
+            hooks: None,
+        },
+    ));
     // `rtmp` is created below: the connection count is read through a cell (Node: the closure refers to the later `const`).
     let rtmp_cell: Rc<std::cell::OnceCell<RtmpServer>> = Rc::default();
     let metrics = o.metrics.then(|| {
@@ -170,24 +168,17 @@ pub async fn start_full(o: FullOptions) -> Full {
             metrics: metrics.clone(),
         });
     let sink_factory: SinkFactory = {
-        let (config, logger, store, factory) = (
+        let (config, logger, store, transcode) = (
             config.clone(),
             logger.clone(),
             store.clone(),
-            Rc::clone(&transcode.factory),
+            Rc::clone(&transcode),
         );
         Rc::new(
             move |info: IngestInfo, ctl: SinkControl| -> Result<Rc<dyn MediaSink>, SinkError> {
                 let output = store.output(&info.connection_id, &info.stream_id);
                 // `pipelineTranscode(transcode, info)`
-                let t = info.transcode.map(|t| PipelineTranscode {
-                    connection_id: info.connection_id.clone(),
-                    stream_id: info.stream_id.clone(),
-                    config: config.transcode.clone(),
-                    ladder: t.ladder,
-                    lease: t.lease,
-                    factory: Rc::clone(&factory),
-                });
+                let t = pipeline_transcode(&transcode, &info);
                 let pipeline = create_media_pipeline(
                     PipelineDeps {
                         hls: config.hls.clone(),
@@ -303,6 +294,7 @@ impl Full {
     }
 
     pub async fn stop(&self) {
+        self.transcode.probe.stop();
         self.rtmp.close().await;
         self.http.close().await;
         self.store.close();

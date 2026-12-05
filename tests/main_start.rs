@@ -1,4 +1,4 @@
-//! RO: `main` start failures through the binary: each N6 rejection (design §1) exits 1 with the ConfigError text on stderr;
+//! RO: `main` start failures through the binary: each remaining N6 rejection (design §1, `recording.storage` until M4) exits 1 with the ConfigError text on stderr;
 //! the failures that Node has too (a missing TLS file, a port in use) have the same stderr bytes as
 //! `node $NODE_ENGINE_DIR/dist/main.js --config <file>` for the same file.
 
@@ -97,19 +97,6 @@ fn rejected(name: &str, c: &Value, problem: &str) {
 }
 
 #[test]
-fn n6_transcode_encoder_other_than_none_exits_1() {
-    for encoder in ["cpu", "gpu"] {
-        let mut c = startable();
-        c["transcode"] = json!({ "encoder": encoder });
-        rejected(
-            &format!("encoder-{encoder}"),
-            &c,
-            "transcode.encoder: only \"none\" is supported by this build yet (M3)",
-        );
-    }
-}
-
-#[test]
 fn n6_recording_storage_exits_1() {
     for (i, storage) in [
         json!({ "type": "dir", "path": "/does/not/matter" }),
@@ -129,7 +116,8 @@ fn n6_recording_storage_exits_1() {
 }
 
 #[test]
-fn n6_all_applicable_rejections_are_reported_together() {
+fn n6_transcode_encoder_next_to_recording_storage_adds_no_rejection() {
+    // M3-T3: `transcode.encoder` cpu / gpu is no longer rejected; only the recording.storage problem is reported.
     let mut c = startable();
     c["transcode"] = json!({ "encoder": "cpu" });
     c["recording"] = json!({ "storage": { "type": "dir", "path": "/does/not/matter" } });
@@ -137,7 +125,7 @@ fn n6_all_applicable_rejections_are_reported_together() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&o.stderr),
-        "invalid config:\n  - transcode.encoder: only \"none\" is supported by this build yet (M3)\n  - recording.storage: not supported by this build yet (M4)\n"
+        "invalid config:\n  - recording.storage: not supported by this build yet (M4)\n"
     );
 }
 

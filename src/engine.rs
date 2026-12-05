@@ -4,8 +4,8 @@
 //! later (`rtmp`, `drain`, `metadata`, `http`, `control`, `metricsServer` in the metrics sources, the drain callback and
 //! `checkDrained`) read them through [`Late`], a set of cells filled once during `run`.
 //!
-//! M1 cuts (design §5, N6), each marked where it would be:
-//! - M3: `checkEncoderAtStart`, `createTranscodeRuntime` beyond the capacity (the probe, the factory), `transcode.probe.stop()`.
+//! Cuts (design §5, N6), each marked where it would be:
+//! - M3-T4c: the FFmpeg transcoder factory of `createTranscodeRuntime` (`encoder` cpu / gpu use the placeholder factory).
 //! - M4: the recorder (`recording.storage` is rejected at start).
 //!
 //! SIGHUP reloads the configuration (`reload::create_reloader`, `main.ts:139-140`).
@@ -32,7 +32,7 @@ use crate::hls::store::{HlsStore, StoreChange, StoreObserver, StoreOptions};
 use crate::http::server::{HttpMetrics, HttpServer, HttpServerOptions, create_http_server};
 use crate::identity::new_boot_id;
 use crate::log::{Logger, create_logger};
-use crate::media::pipeline::{PipelineDeps, PipelineTranscode, create_media_pipeline};
+use crate::media::pipeline::{PipelineDeps, create_media_pipeline};
 use crate::media::rendition::PipelineOutput;
 use crate::metadata::hub::{MetadataHub, MetadataHubOptions, MetadataStore};
 use crate::metrics::engine::{
@@ -46,8 +46,11 @@ use crate::rtmp::lifecycle::{LifecycleObserver, Snapshot};
 use crate::rtmp::server::{RtmpServer, RtmpServerOptions, create_rtmp_server};
 use crate::rtmp::sink::{CloseReason, IngestInfo, MediaSink, SinkControl, SinkError, SinkFactory};
 use crate::tls::load_all_tls;
-use crate::transcode::types::TranscoderFactory;
-use crate::transcode::{create_transcode_capacity, placeholder_transcoder_factory};
+use crate::transcode::probe::{EncoderProbe, ProbeConfig, check_encoder_at_start};
+use crate::transcode::{
+    TranscodeHooks, TranscodeRuntime, TranscodeRuntimeOptions, create_transcode_runtime,
+    pipeline_transcode,
+};
 
 /// Objects that Node's closures reach before they exist; filled once by `run`.
 #[derive(Default)]
@@ -66,6 +69,7 @@ struct Engine {
     logger: Logger,
     events: EventSender,
     store: HlsStore,
+    probe: EncoderProbe,
     late: Rc<Late>,
     wait_timer: Cell<Option<TimerId>>,
     wait_done: Cell<bool>,
@@ -186,7 +190,7 @@ impl Engine {
     /// `closing` (main.ts:149). Its first step runs now; the awaits follow on the executor.
     fn closing(self: Rc<Self>) {
         self.logger.info("engine stopping", &[]);
-        // M3: `transcode.probe.stop()` (main.ts:151).
+        self.probe.stop(); // main.ts:151
         tokio::task::spawn_local(async move {
             match self.shutdown_steps().await {
                 Ok(()) => exit(0),
@@ -289,7 +293,7 @@ fn make_sink_factory(
     config: Rc<Config>,
     logger: Logger,
     store: HlsStore,
-    factory: TranscoderFactory,
+    transcode: Rc<TranscodeRuntime>,
 ) -> SinkFactory {
     Rc::new(
         move |info: IngestInfo, ctl: SinkControl| -> Result<Rc<dyn MediaSink>, SinkError> {
@@ -297,14 +301,7 @@ fn make_sink_factory(
             // produce changes.
             let output = store.output(&info.connection_id, &info.stream_id);
             // `pipelineTranscode(transcode, info)` (transcode/index.ts:49).
-            let transcode = info.transcode.map(|t| PipelineTranscode {
-                connection_id: info.connection_id.clone(),
-                stream_id: info.stream_id.clone(),
-                config: config.transcode.clone(),
-                ladder: t.ladder,
-                lease: t.lease,
-                factory: Rc::clone(&factory),
-            });
+            let transcode = pipeline_transcode(&transcode, &info);
             let child = logger.child(&[
                 ("connectionId", json!(info.connection_id)),
                 ("streamId", json!(info.stream_id)),
@@ -345,13 +342,45 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
     // Design §2, §4.1 step 1: all TLS material is read and parsed before anything starts; failure exits with code 1.
     let tls = load_all_tls(&config).map_err(|e| e.to_string())?;
     let credentials = Rc::new(Credentials::from_config(&config));
-    // M3: `await checkEncoderAtStart(config.transcode)` with the `transcode encoder check failed` log (main.ts:30-35).
-    // M3: `createTranscodeRuntime` also builds the probe and the transcoder factory (hooks `failure` / `restart` into the
-    // metrics); M1 has the capacity only (`encoder: none` is the only accepted value).
-    let transcode_capacity = create_transcode_capacity(&config.transcode);
-    // `createTranscodeRuntime`'s `factory`: `encoder: none` (the only accepted value until M3-T3) is the placeholder
-    // (transcode/index.ts:44).
-    let transcode_factory: TranscoderFactory = placeholder_transcoder_factory();
+    // P9 design D21: an unusable encoder fails the start (exit code 1, via the caller) with a clear log (main.ts:30-35).
+    if let Err(e) = check_encoder_at_start(&ProbeConfig::from(&config.transcode), None).await {
+        logger.error(
+            "transcode encoder check failed",
+            &[
+                ("encoder", json!(config.transcode.encoder.as_str())),
+                ("error", json!(e)),
+            ],
+        );
+        return Err(e);
+    }
+    // The metrics exist after the runtime (their gauges read it): the hooks look them up when a session fails or restarts
+    // (main.ts:36-38).
+    let metrics_cell: Rc<OnceCell<Rc<EngineMetrics>>> = Rc::default();
+    let transcode = Rc::new(create_transcode_runtime(
+        &config.transcode,
+        &logger,
+        TranscodeRuntimeOptions {
+            hooks: Some(TranscodeHooks {
+                failure: {
+                    let c = Rc::clone(&metrics_cell);
+                    Rc::new(move || {
+                        if let Some(m) = c.get() {
+                            m.transcoder_failure();
+                        }
+                    })
+                },
+                restart: {
+                    let c = Rc::clone(&metrics_cell);
+                    Rc::new(move || {
+                        if let Some(m) = c.get() {
+                            m.transcoder_restart();
+                        }
+                    })
+                },
+            }),
+            ..Default::default()
+        },
+    ));
     if config.http.shield_secret.is_none() {
         logger.warn(
             "http.shieldSecret is not set: the Shield credential check is disabled",
@@ -369,8 +398,8 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
             Rc::clone(&late),
         );
         let (c_in, c_limit) = (
-            Rc::clone(&transcode_capacity),
-            Rc::clone(&transcode_capacity),
+            Rc::clone(&transcode.capacity),
+            Rc::clone(&transcode.capacity),
         );
         Rc::new(create_engine_metrics(EngineMetricSources {
             connections: Box::new(move || {
@@ -401,6 +430,10 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
             recording: None,
         }))
     });
+
+    if let Some(m) = &metrics {
+        let _ = metrics_cell.set(Rc::clone(m));
+    }
 
     // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
     let events = {
@@ -473,6 +506,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         logger: logger.clone(),
         events: events.clone(),
         store: store.clone(),
+        probe: transcode.probe.clone(),
         late: Rc::clone(&late),
         wait_timer: Cell::new(None),
         wait_done: Cell::new(false),
@@ -486,12 +520,12 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
             Rc::clone(&config),
             logger.clone(),
             store.clone(),
-            Rc::clone(&transcode_factory),
+            Rc::clone(&transcode),
         ),
     );
     rtmp_opts.credentials = Some(Rc::clone(&credentials));
     rtmp_opts.tls = tls.rtmps;
-    rtmp_opts.transcode_capacity = Some(Rc::clone(&transcode_capacity));
+    rtmp_opts.transcode_capacity = Some(Rc::clone(&transcode.capacity));
     if let Some(m) = &metrics {
         let (b, t, a) = (Rc::clone(m), Rc::clone(m), Rc::clone(m));
         rtmp_opts.on_ingest_bytes = Some(Rc::new(move |n| b.ingest_bytes(n)));

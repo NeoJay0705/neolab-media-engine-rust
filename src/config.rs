@@ -7,7 +7,7 @@
 //! Numbers that Node keeps as JS Numbers are stored as `u64` (ports as `u16`) after validation; a value
 //! above `u64::MAX` (accepted by Node where the key has no upper bound) saturates.
 //!
-//! The Node file has no start rejections: [`check_supported`] / [`load_config_for_start`] add the M1 ones (design §1 N6).
+//! The Node file has no start rejections: [`check_supported`] / [`load_config_for_start`] add the ones that remain (design §1 N6: `recording.storage`, until M4).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -287,8 +287,8 @@ fn matches_node_id_re(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// A character of the JS regex class `\s`.
-fn is_js_whitespace(c: char) -> bool {
+/// A character of the JS regex class `\s` (also the characters `String.prototype.trim` removes).
+pub(crate) fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
@@ -557,7 +557,8 @@ impl Config {
     }
 }
 
-/// `load_config` plus the M1 start rejections of design §1 N6. This is what the binary uses.
+/// `load_config` plus the start rejections of design §1 N6 that remain (`recording.storage`, until M4). This is what the
+/// binary uses.
 pub fn load_config_for_start(path: &str) -> Result<Config, ConfigError> {
     let config = load_config(path)?;
     check_supported(&config)?;
@@ -566,14 +567,9 @@ pub fn load_config_for_start(path: &str) -> Result<Config, ConfigError> {
 
 /// Design §1 N6: the full schema is accepted, but a value that enables a feature this build does not have yet
 /// fails the start. Each rejection is one problem; all that apply are reported together.
-// TODO(M3): the transcode.encoder one; TODO(M4): the recording.storage one.
+// TODO(M4): the recording.storage one. (The transcode.encoder one ended with M3-T3.)
 pub fn check_supported(config: &Config) -> Result<(), ConfigError> {
     let mut problems = Vec::new();
-    if config.transcode.encoder != TranscodeEncoder::None {
-        problems.push(
-            "transcode.encoder: only \"none\" is supported by this build yet (M3)".to_string(),
-        );
-    }
     if config.recording.storage.is_some() {
         problems.push("recording.storage: not supported by this build yet (M4)".to_string());
     }
