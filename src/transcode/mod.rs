@@ -1,8 +1,12 @@
 //! Port of `node:src/transcode/index.ts` (design §5: `types`, `capacity`, `plan` in M1; M3-T2: the rest of `types` and the
-//! placeholder factory; M3-T3: `probe`, `createTranscodeRuntime` and `pipelineTranscode`). The FFmpeg transcoder factory of
-//! `createTranscodeRuntime` and the other files (`mkv`, `flvreader`, `command`, `session`, `transcoder`) are later M3 tasks.
+//! placeholder factory; M3-T3: `probe`, `createTranscodeRuntime` and `pipelineTranscode`; M3-T4a: `mkv`, `flvreader`,
+//! `command`). The FFmpeg transcoder factory of `createTranscodeRuntime` and the other files (`session`, `transcoder`) are
+//! later M3 tasks.
 
 pub mod capacity;
+pub mod command;
+pub mod flvreader;
+pub mod mkv;
 pub mod plan;
 pub mod probe;
 pub mod types;
