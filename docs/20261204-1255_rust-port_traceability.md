@@ -70,7 +70,7 @@ Golden-hash checks inside RT files are dropped (requirements F2) and covered by 
 | transcode-process.test.ts | 8 | M3 | BB | |
 | transcode-session.test.ts | 12 | M3 | RT | |
 | transcode-transcoder.test.ts | 16 | M3 | RT | |
-| e2e/container.test.ts | 5 | M5 | BB | D2 switch in M5 |
+| e2e/container.test.ts | 5 | M5 | BB | D2 switch (M5-D9): with `ENGINE_BIN` set, case 1 expects `/app` to hold only `neolab-media-engine` |
 | e2e/ertmp-e2e.test.ts | 2 | M3 | BB | |
 | e2e/ingest-compat.test.ts | 1 | M1 | BB | |
 | e2e/metadata-builder.test.ts | 2 | M1 (V1), M3 (V7) | BB | |
@@ -143,4 +143,4 @@ M4 (addendum `docs/20261205-1530_rust-port_M4-design.md` §3):
 | R10.6 operational metrics | M1 (M2: reload metric; M3: transcoding values; M4: recording values) | M1: BB p5-process, recording-process (line 221). Later: BB p7-reload, transcode-process, recording-process |
 | R10.2, R10.3, R10.5 load tools, measurement | M1 | Node load tool with design H3; requirements §7 report |
 | R10.8 transcoding measurement | M3 | Node transcoding load tool (`ENGINE_BIN`; text line names the engine CPU instead of ELU, M3-T0b) |
-| R15.1–R15.6 packaging, CI | M5 | BB e2e/container; CI run |
+| R15.1–R15.6 packaging, CI | M5 | BB e2e/container 5/5 with the GPU case from a cold CUDA cache, uid 1000, no Node.js in the image (M5 design V1); `ci` run on GitHub with the GPU skip reason (V2); manually started `e2e` run (V3); `docs/operations.md` §13 against the `Dockerfile` and workflows (V4); annotated tag `v0.1.0` on the accepted commit (V6) |

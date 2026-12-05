@@ -1,0 +1,178 @@
+# Media Engine Core — Operations Notes
+
+Living document for deployment of the Rust engine. Its behavior is the Node engine's `v0.1.0` except the approved differences of `docs/20261204-1158_rust-port_requirements.md` §5 (D1 metrics, D2 container) and the TLS key types of §10.
+`node:` paths refer to the Node engine repository (`github.com/NeoJay0705/neolab-media-engine`) at commit `79cc9a9` (branch `rust-port-harness`; its engine source is tag `v0.1.0`, and its tests and load tools start this engine through `ENGINE_BIN`). Design references: `node:docs/media-engine-core_P2-lifecycle-control_design.md`, `node:docs/media-engine-core_P3-metadata-stream_design.md`, `node:docs/media-engine-core_P5-ops-hardening_design.md`, `node:docs/media-engine-core_P9-abr-ertmp_design.md`.
+
+## 1. Listeners
+
+| Listener | Config | Default port | Callers | Protection |
+|---|---|---|---|---|
+| RTMP ingest | `rtmp` | 1935 | Encoders, through the L4 LB | Admission hook (fail closed) |
+| RTMPS ingest (optional) | `rtmps` (absent = off) | 443 | Encoders, through the L4 LB | TLS + admission hook |
+| Media HTTP(S) | `http`, `http.tls` (absent = cleartext) | 8080 | The Shield only | Network restriction + `http.shieldSecret` bearer (absent = check off, warned at start; set it in production) |
+| Control | `control` | 8090 | Backend, playlist servers, L4 LB / orchestrator probes | Private network only; `/v1/metadata/subscribe` requires `metadata.secret` bearer; other `/v1/*` require `control.secret` bearer; `/health/*` has no credential |
+| Metrics | `metrics` (`enabled` default `true`; `host` default `0.0.0.0`; `port` default 9464, 0 = ephemeral) | 9464 | Prometheus scraper | **Internal network only, no authentication.** `GET /metrics` only (Prometheus text format 0.0.4); stays up while draining; `metrics.enabled: false` = no listener |
+
+Advertise the addresses the private services can reach in `advertise.mediaUrl` and `advertise.controlUrl`; they are sent in `node_up` (with `endpoints.metadata`, the subscribe URL on the control listener).
+
+Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `node:docs/media-engine-core_P4-observability-loadtest_design.md` §3, `node:docs/media-engine-core_P5-ops-hardening_design.md` §6, `node:docs/media-engine-core_P7-credential-reload_design.md` and `node:docs/media-engine-core_P9-abr-ertmp_design.md` §5. This engine does not export the Node-only metrics `engine_event_loop_active_seconds_total`, `engine_event_loop_idle_seconds_total` and the `engine_memory_bytes` types `heap_used`, `heap_total`, `external` and `array_buffers` (`rss` is exported); a node is saturated when its CPU utilization from `engine_process_cpu_seconds_total` exceeds 0.8.
+
+PROXY protocol: `rtmp.proxyProtocol` / `rtmps.proxyProtocol` (default `false`). Enable it only when the L4 LB sends a PROXY v1 or v2 header on **every** connection to that listener; then a connection without a valid header is closed, and the header's client address is the source address sent to the admission hook and logged. LB health checks that send a v2 `LOCAL` header are accepted.
+
+## 2. Secrets
+
+| Secret | Direction | Used for |
+|---|---|---|
+| `hook.secret` | engine → backend | Admission hook and lifecycle events (`Authorization: Bearer`) |
+| `control.secret` | backend → engine | Control API |
+| `http.shieldSecret` | Shield → engine | Media output |
+| `metadata.secret` | playlist server → engine | Metadata subscription |
+
+Secrets live only in the config file; they are never logged. Use `config.example.json` as a template; never commit a real config.
+
+`control.secret`, `metadata.secret` and `http.shieldSecret` accept one string or an array of strings; any listed value is accepted. `hook.secret` is one string.
+
+Rotation without restart (`SIGHUP` re-reads the config file, design `node:docs/media-engine-core_P7-credential-reload_design.md`):
+- Inbound secret: add the new value next to the old one → `SIGHUP` → move the callers to the new value → remove the old value → `SIGHUP`.
+- `hook.secret`: make the backend accept both the old and the new value → change it → `SIGHUP` (later hook calls and event deliveries, including retries of queued events, use the new value) → the backend drops the old value.
+
+A reload is all-or-nothing: an invalid config, certificate or key (including the key types of §10) keeps every running value (log `config reload failed`). Other changed keys, and enabling or disabling RTMPS, HTTP TLS or the Shield check, are not applied (log `config reloaded` at `warn` with `ignored` key names); they need a restart (drain first). Open connections, including metadata subscriptions, are not affected by a reload.
+
+## 3. Health and draining
+
+- Liveness: `GET /health/live`. Readiness: `GET /health/ready` — 503 `{"error":"draining"}` while draining, else 503 `{"error":"full"}` while the stream count is at `rtmp.maxStreams`, else 200. Point the L4 LB health check at readiness so a draining or full engine stops receiving new publishes.
+- API drain: `PUT /v1/node/draining {"draining": true|false}`. The process keeps running until the backend leaves draining.
+- Signal drain (SIGTERM or SIGINT): new publishes are rejected; the process exits when the connection count reaches 0, or when `shutdown.maxDrainWaitMs` expires (absent = unlimited), then (with recording) waits up to `shutdown.recordingFlushTimeoutMs` for recording uploads, sends pending metadata and ends every subscription for up to `shutdown.flushTimeoutMs`, closes the listeners, and flushes events for up to `shutdown.flushTimeoutMs`. Repeated signals are ignored; use SIGKILL to stop at once (events are lost).
+- **Orchestrator termination grace period ≥ `maxDrainWaitMs` + 2 × `flushTimeoutMs` + 1 s (+ `recordingFlushTimeoutMs` with recording).** With an unlimited drain wait, the grace period decides when live streams are cut.
+
+## 4. Events
+
+- `POST events.url` with `{ "events": [...] }`, at least once, in `seq` order, one request at a time. The backend de-duplicates by `(nodeId, bootId, seq)`.
+- A `seq` gap means events were dropped (buffer `events.bufferSize`); reconcile with `GET /v1/connections`. A new `bootId` means the node restarted and its old connections are gone.
+
+## 5. Metadata stream
+
+- Protocol: `docs/metadata-protocol.md` (the contract for playlist servers). `POST /v1/metadata/subscribe` with `{"streamIds": [...]}` or `{"shard": {"k": k, "n": n}}`. One subscription per playlist-server instance and engine; re-subscribe to change the filter.
+- Heartbeat: `metadata.heartbeatIntervalMs` (default 5000) when nothing else was written; subscribers treat 3 intervals of silence as a dead subscription. Keep any LB or firewall idle timeout on this path above the interval.
+- Subscriptions stay available while draining. A subscriber that makes no progress while its backlog is over 1 MiB is disconnected after `metadata.noProgressTimeoutMs`; it re-subscribes and gets a new snapshot.
+- `metadata.batchMaxMessages` / `metadata.batchMaxWaitMs` (N/T) default to 100 / 1 ms, chosen from the P4 measurements of the Node engine (`node:docs/media-engine-core_P4-observability-loadtest_report.md`). A larger T lowers the batch rate a playlist server must handle at the cost of up to T ms of added metadata latency; the engine-side cost did not depend on T.
+
+## 6. Limits
+
+| Key | Default | Effect when reached |
+|---|---|---|
+| `rtmp.maxConnections` | 1000 | Open RTMP + RTMPS TCP sockets (any state). A new socket is closed at once (no `connectionId`, no event); counted in `engine_rtmp_tcp_rejected_total` |
+| `rtmp.maxStreams` | absent = unlimited | Admitting or admitted connections. A new publish is rejected before the hook (`closed` reason `rejected`, detail `max_streams`); readiness reports `full`. Set it from a capacity measurement on the target hardware (`ENGINE_BIN=<engine binary> npm run loadtest` in the Node repository, `node:tools/loadtest/README.md`; reference figures: `docs/20261204-2100_rust-port_M1-comparison_report.md`) |
+| `hook.maxConcurrent` | 100 | Admission hook calls in flight. A new publish is rejected before the hook (`rejected`, detail `hook_busy`) |
+| `rtmp.maxIngestBitrate` / `rtmp.ingestBitrateWindowSec` | 20000000 bit/s / 10 s | Average ingest bitrate of one connection over the window. The connection is closed with reason `limit_exceeded`. Raise it for 4K sources; `0` disables it |
+
+## 7. Ingest timestamps
+
+| Key | Default | Effect |
+|---|---|---|
+| `rtmp.timestampToleranceMs` | 100 (integer 0–1000) | A backward timestamp step up to this value is corrected (video moved forward by 1 ms keeping its presentation time, audio held); a larger one starts a discontinuity |
+| `rtmp.timestampJumpMs` | `min(5000, hls.maxSegmentDurationSec × 500)` | A forward step above this value starts a discontinuity (same init segment unless the codec configuration changed; `programDateTime` re-anchored). Must be greater than the tolerance and less than `hls.maxSegmentDurationSec × 1000` |
+
+The 32-bit RTMP timestamp wrap is continuous. Accepted encoder variants: digest handshake, aggregate messages, AMF3 commands with a leading 0 byte, HE-AAC / HE-AAC v2 signalling. Verified with test clients and FFmpeg. Device-tested on the Node engine (the Rust engine produces the same output for the same input, differential suite; it was not device-tested): PRISM Live Studio on iOS (publish, camera switch, background and return; retested after the P8 part-duration fix: every part ≤ `PART-TARGET`, non-final parts ≥ 85 %, no `part_exceeds_target`). Not device-tested: Streamlabs, Android encoders.
+
+A mobile encoder in the background keeps the connection open but sends no media. `rtmp.noMediaTimeoutMs` (default 10 s) then closes it, and the app reconnects as a new connection when it returns. To keep a short background period on one connection, raise `rtmp.noMediaTimeoutMs` above it. On return the stream continues on the same connection, after a discontinuity when the encoder's timestamps jumped by more than `rtmp.timestampJumpMs` (as PRISM's do); a pause longer than `rtmp.stallTimeoutMs` also emits `stalled` and `recovered` events.
+
+## 8. Alerts
+
+Every metric below maps to an action. No metric label carries a `connectionId` or `streamId`.
+
+| Metric | Alert | Action |
+|---|---|---|
+| `engine_admissions_total{result="hook_error"\|"hook_timeout"}`, `engine_hook_duration_seconds` | Hook failures, or hook latency rising | Check the backend admission hook |
+| `engine_rtmp_connections` / `engine_rtmp_max_streams`, `engine_admissions_total{result="capacity"}` | Near or at the stream limit | Scale out |
+| `engine_rtmp_tcp_rejected_total` | Any sustained increase | Look for a connection flood |
+| `engine_events_dropped_total`, `engine_event_delivery_failures_total` | Any drop, or sustained failures | Check the backend event endpoint; the backend reconciles with `GET /v1/connections` |
+| `engine_connections_closed_total{reason="protocol_error"\|"timeout"\|"limit_exceeded"}` | Spikes | Check encoders or the network |
+| `engine_http_responses_total{code=~"5.."}`, `{code="401"}` | Spikes (health endpoints are not counted) | 5xx: check load; 401: check the Shield / subscriber credentials |
+| `engine_config_reloads_total{result="failure"}` | Any increase | Fix the config file or certificate files (see the `config reload failed` log line) and send `SIGHUP` again |
+| `engine_transcode_encoders_in_use` / `engine_transcode_encoders_limit`, `engine_admissions_total{result="transcode_capacity"}` | Near or at the limit; limit 0 while `encoder` is `gpu` | Scale out transcoding nodes; limit 0 means the GPU probe fails (driver, device) |
+| `engine_transcoder_failures_total`, `engine_transcoder_restarts_total` | Sustained increase | See the `transcoder session failed` log lines (cause and FFmpeg stderr); a GeForce session-limit error means `maxEncoders` is too high |
+| `engine_recording_segments_dropped_total` | Any increase | Check object storage and the node network; the dropped segments are gaps in the recording |
+| `engine_recording_upload_failures_total` | Sustained increase | Check storage credentials, quota and network (see the `recording` warning log lines) |
+| `engine_recording_buffer_bytes` / `engine_recording_buffer_limit_bytes` | Near the limit | Check storage latency or node upload bandwidth; scale out |
+
+## 9. Logs
+
+JSON lines on stdout. `log.level` (default `info`; `debug`, `info`, `warn`, `error`) sets the minimum level. Every close of a connection that has a `connectionId` logs one `connection closed` line with `connectionId`, `streamId`, `reason`, `detail`, `remoteAddress` and `durationMs` (`warn` for `protocol_error` and `limit_exceeded`). Closes before a `connectionId` exists and per-command RTMP logs are at `debug`.
+
+## 10. TLS
+
+Certificates and keys are read at start; an unreadable or invalid file stops the start (exit code 1). RSA keys shorter than 2048 bits and EC P-521 keys are not supported: the start fails with `<listener>: keyPath <path> is not a valid private key`, and a `SIGHUP` reload with such a key fails the same way (the running certificate stays). Use RSA ≥ 2048, P-256, P-384 or Ed25519. To replace a certificate, update the files (or `certPath` / `keyPath`) and send `SIGHUP`: new TLS connections use the new certificate, open ones keep theirs. Enabling or disabling TLS on a listener requires a restart.
+
+## 11. Transcoding and E-RTMP (P9)
+
+Ingest accepts E-RTMP H.264, HEVC and AV1 (also legacy FLV codec id 12 HEVC), E-RTMP multitrack (each video track is a rendition) and Opus, FLAC and AC-3 audio (transcoded to AAC). HDR (PQ/HLG) closes with `protocol_error`, detail `hdr_unsupported`. The engine serves `live/<cid>/master.m3u8` (renditions under `r<id>/`); the metadata protocol is version 2 (`metadata-protocol.md`).
+
+| Key | Default | Effect |
+|---|---|---|
+| `transcode.encoder` | `none` | `none`: no transcoding (capacity 0): a non-empty hook list is `rejected`, HEVC/AV1 sources (which need the H.264 compatibility rendition) close with `limit_exceeded`, Opus/FLAC/AC-3 audio closes with `protocol_error`. `gpu`: NVENC; the start fails (exit 1) when the NVENC probe fails. `cpu`: libx264, for development and testing |
+| `transcode.ffmpegPath` | `ffmpeg` | External FFmpeg 6.1 or later with `h264_nvenc` (gpu) or `libx264` (cpu). Checked at start: for `gpu` an NVENC encode through `hwupload_cuda,scale_cuda` (up to 60 s; it compiles and caches the CUDA filter, about 7 s on a cold cache), `ffmpeg -version` for `cpu` |
+| `transcode.maxEncoders` | 0 | Capacity in encoders: one per transcoded or compatibility video rendition and one for audio transcoding. Admission reserves the hook's rendition count (else `rejected`, detail `transcode_capacity`) and adjusts it when the codecs are known (else `limit_exceeded`, detail `transcode_capacity`). GeForce: at most 8 (NVENC session limit). CPU: from the most expensive expected source (`docs/20261205-1142_rust-port_M3-transcode_report.md`) |
+| `transcode.compatBitrateKbps`, `audioBitrateKbps` | 6000, 128 | H.264 compatibility rendition (for HEVC/AV1 sources) and AAC bitrates |
+| `transcode.stallTimeoutMs`, `maxInputBufferMs`, `restartMaxDelayMs`, `gpuProbeIntervalMs` | 3000, 2000, 30000, 30000 | Transcoder failure detection, restart backoff cap and GPU re-probe interval |
+
+The hook response may carry `transcode: [{ height, bitrate, maxFrameRate }]` (`node:examples/hook-server/allow.example.json`). Renditions at or above the source height are dropped; multitrack input ignores the list. A transcoder failure keeps the ingest and the source rendition; the affected renditions (all of them when audio is transcoded) show `EXT-X-GAP` until FFmpeg restarts at a later segment (backoff from 1 s, doubling to `restartMaxDelayMs`). Changes to `transcode.*` need a restart.
+
+Deployment:
+- FFmpeg is not shipped with the engine; install it on the host or in the image (the Ubuntu build is GPL and runs as a separate program).
+- (P11) CUDA compute cache: FFmpeg's CUDA filter is compiled for the GPU at first use (about 7 s), longer than `maxInputBufferMs`; the start check compiles it and writes it to the cache, and the sessions load it from there. The cache directory (`CUDA_CACHE_PATH`, else `$HOME/.nv/ComputeCache`) must be writable by the engine user, and `CUDA_CACHE_DISABLE` must not be set; otherwise every GPU session fails with `input_backlog`. Check this for service accounts without a writable home (for example systemd `DynamicUser` or `ProtectHome`).
+- GPU: NVIDIA driver with NVENC/NVDEC. Containers need the NVIDIA Container Toolkit with `NVIDIA_DRIVER_CAPABILITIES` including `video` (for example `compute,utility,video`) and, on Kubernetes, the NVIDIA device plugin.
+- Cloud NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3 (T4). Data-center GPUs have no session limit; set `maxEncoders` from a load-tool run (`ENGINE_BIN=<engine binary> npm run loadtest -- --mode transcode` in the Node repository, `node:tools/loadtest/README.md`). Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output.
+- HEVC: ingesting and decoding HEVC may need a patent license (Access Advance) in some deployments; this is a business decision (`node:docs/media-engine-core_requirements.md` §11.4). Output renditions are H.264 only.
+
+## 12. Recording (P10)
+
+A publish whose admission hook response has `"record": true` is recorded: the engine uploads every init and complete segment of every rendition to object storage, plus index objects (`docs/metadata-protocol.md` §10). It never deletes objects. With `recording.storage` absent, such a publish is rejected (`closed` reason `rejected`, detail `record_unsupported`).
+
+| Key | Default | Effect |
+|---|---|---|
+| `recording.storage` | absent (disabled) | `{ "type": "s3", "endpoint", "region", "bucket", "accessKeyId", "secretAccessKey", "pathStyle": false, "prefix": "" }`, or `{ "type": "dir", "path", "prefix": "" }` for development and tests only. Object keys are `<prefix>live/<connectionId>/[r<id>/]…`; a non-empty prefix gets a trailing `/` |
+| `recording.maxBufferBytes` | 1073741824 | Memory for data waiting for upload. Over it, new segments are dropped (reported). Size it as the node's recorded bitrate × the storage outage to survive (100 streams × 6 Mbit/s ≈ 75 MB/s → about 14 s at the default) |
+| `recording.maxConcurrentUploads` | 64 | Requests in flight per node |
+| `recording.retryTimeoutMs`, `recording.requestTimeoutMs` | 60000, 15000 | A failed upload is retried (1 s doubling to 10 s) until `retryTimeoutMs`, then dropped; each request is aborted after `requestTimeoutMs` |
+| `recording.indexIntervalMs` | 60000 | Interval of index objects while a connection is recorded |
+| `shutdown.recordingFlushTimeoutMs` | 10000 | At exit, time for pending uploads and final indexes before the metadata flush; add it to the orchestrator termination grace period. Segments not uploaded by then are reported dropped and their recording stays incomplete |
+
+Changes to `recording.*` need a restart (SIGHUP does not reload them).
+
+Storage:
+- AWS S3: `endpoint` `https://s3.<region>.amazonaws.com`, the bucket's `region`; `pathStyle: false`.
+- Google Cloud Storage: `endpoint` `https://storage.googleapis.com`, `region` `auto`, and an HMAC key of a service account with object create permission on the bucket (`accessKeyId` = HMAC access ID, `secretAccessKey` = HMAC secret). Manual check after setup: publish one recorded stream, stop it, and confirm the bucket has `init-*.mp4`, `seg-*.m4s` and an `index-*.json` with `"complete": true` under `<prefix>live/<connectionId>/`.
+- Other S3-compatible services: usually `pathStyle: true`.
+- The bucket's lifecycle rules (or another system) delete objects; the engine does not. Viewers read objects through the CDN from the bucket, not from the engine.
+- A crash loses the segments not yet uploaded, and the recording has no complete index.
+- Capacity: recording adds upload bandwidth (the sum of rendition bitrates per recorded stream) and HTTPS CPU; the capacity figures (`docs/20261204-2100_rust-port_M1-comparison_report.md`, `docs/20261205-1142_rust-port_M3-transcode_report.md`) were measured without recording.
+
+## 13. Container
+
+The repository's `Dockerfile` builds one image for `transcode.encoder` `none`, `cpu` and `gpu`: the engine compiled with Rust 1.98.1 on Debian 13 (`rust:1.98.1-trixie`), run on `debian:trixie-slim` with Debian's FFmpeg 7.1. The image has no Node.js; `/app` holds only the binary `/app/neolab-media-engine`. The process runs as `engine` (uid 1000) and reads its config from `/etc/neolab-media-engine/config.json`; the image holds no config. Logs are JSON lines on stdout.
+
+Build from a release tag (private services pin the tag, Node requirements R15.5):
+
+```bash
+git checkout v0.1.0
+docker build -t neolab-media-engine:v0.1.0 .
+# optional: pin the base images
+docker build --build-arg RUST_IMAGE=rust:1.98.1-trixie@sha256:<digest> \
+  --build-arg RUNTIME_IMAGE=debian:trixie-slim@sha256:<digest> -t neolab-media-engine:v0.1.0 .
+```
+
+Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit; the image sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`; on Kubernetes the NVIDIA device plugin):
+
+```bash
+docker run -d --name engine --network host --stop-timeout <seconds> \
+  -v /etc/neolab-media-engine:/etc/neolab-media-engine:ro \
+  neolab-media-engine:v0.1.0
+```
+
+- Ports: inside the container use ports ≥ 1024 (a non-root process cannot bind lower ports where `net.ipv4.ip_unprivileged_port_start` is not lowered, as on Kubernetes); expose 443 for RTMPS through the L4 LB or a port mapping. With port mappings (`-p`) instead of the host network, listeners must bind `0.0.0.0` and `advertise.*` must name the addresses reachable from outside.
+- Mounts: config and TLS files must be readable by the container user. For `SIGHUP` rotation (§2, §10) mount the directory, not a single file or a Kubernetes `subPath`: those pin the original file, so a replaced file is never seen. A `dir` recording store must be writable by the container user.
+- CUDA compute cache (`gpu`): the image sets `CUDA_CACHE_PATH=/var/cache/cuda` (mode 1777, any uid). With a read-only root filesystem mount a writable volume there (for example an `emptyDir`); a persistent volume only shortens the start check (§11).
+- Signals: the engine is PID 1 and handles `SIGTERM`, `SIGINT` and `SIGHUP` itself. `docker stop` or pod termination sends `SIGTERM` (signal drain, §3); set `--stop-timeout` or `terminationGracePeriodSeconds` to the §3 grace period (the Docker default is 10 s). `docker kill -s HUP engine` reloads (§2).
+- Licensing: this repository does not publish images. The image contains Debian's FFmpeg (GPL); running a self-built image in your own service does not distribute it, but whoever distributes a built image (a public registry, customers) must meet the GPL terms for FFmpeg, such as offering its source (Debian source packages).
+- Verification: in the Node repository, `ENGINE_BIN=<engine binary> ENGINE_IMAGE=<image> npx vitest run --config vitest.e2e.config.ts --reporter=verbose test/e2e/container.test.ts` runs `node:test/e2e/container.test.ts`, the container tests (playback, CPU and GPU transcoding, signals, image contents); without `ENGINE_IMAGE` they are skipped. CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy`, `cargo test`, the Node black-box process tests against the release binary, the image build and a check that the image has no Node.js on every push and pull request to `main`; `.github/workflows/e2e.yml` runs the Node end-to-end tests with the binary and the image, and the S3 recording test, when started manually. Both check out the Node repository at the commit above. GPU cases are skipped on machines without NVENC.
