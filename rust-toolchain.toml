@@ -1,0 +1,5 @@
+# Toolchain pin. The Dockerfile's RUST_IMAGE (rust:<version>-trixie) must name the same version.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

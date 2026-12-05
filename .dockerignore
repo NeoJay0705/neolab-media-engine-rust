@@ -1,0 +1,7 @@
+# Allowlist: nothing but the build inputs enters the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!tests/vectors/nodeerr.json
+!tests/vectors/status_codes.json
