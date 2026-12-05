@@ -13,8 +13,8 @@
 //! across a call into a follower, the scheduler, the shared audio or the session: Node's code re-enters itself synchronously
 //! (a follower's `onMisaligned` fails the session, a session's `end()` reports `done` which starts the next session, ...) and
 //! the Rust code must do the same in the same order. A `Result` error of a follower / the shared audio is where Node throws:
-//! it ends in a panic with the same message (the pipeline logs a panic of `close` as `transcoder close failed`; elsewhere it
-//! is an uncaught error as in Node). Frames cross the session boundary as `f64` (the FLV reader's JS numbers); the followers
+//! it ends in an unwind with the same message ([`js_throw`]: no panic hook, so nothing on stderr; the pipeline logs an unwind
+//! of `close` as `transcoder close failed`; elsewhere it is an uncaught error as in Node). Frames cross the session boundary as `f64` (the FLV reader's JS numbers); the followers
 //! take `i64` ticks, so a frame time is rounded (it is an integer unless the session base is not a whole millisecond).
 
 use std::cell::{Cell, RefCell};
@@ -26,7 +26,6 @@ use std::rc::{Rc, Weak};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::TranscodeHooks;
 use super::command::{
     CommandAudio, CommandOptions, CommandSource, CommandVideoOutput, FIRST_OUTPUT_FD,
     build_ffmpeg_args,
@@ -39,6 +38,7 @@ use super::plan::{
 use super::probe::EncoderProbe;
 use super::session::{FfmpegSession, SessionHandlers, SessionOptions, SessionOutputSpec};
 use super::types::{AudioFrame, CreateFollowerOpts, Transcoder, TranscoderFactory, TranscoderHost};
+use super::{TranscodeHooks, js_throw};
 use crate::config::TranscodeEncoder;
 use crate::log::{Clock, system_clock};
 use crate::media::aac::AacConfig;
@@ -107,7 +107,7 @@ impl SessionLike for RealSession {
             data: f.data.clone(),
         });
         if let Err(e) = r {
-            panic!("{}", e.0);
+            js_throw(e.0);
         }
     }
     fn write_audio(&self, f: &AudioFrame) {
@@ -116,7 +116,7 @@ impl SessionLike for RealSession {
             data: f.data.clone(),
         });
         if let Err(e) = r {
-            panic!("{}", e.0);
+            js_throw(e.0);
         }
     }
     fn end(&self) {
@@ -137,11 +137,11 @@ fn default_start_session(
     FfmpegSession::new(o, h).map(|s| Rc::new(RealSession(s)) as Rc<dyn SessionLike>)
 }
 
-/// A follower / shared audio call that Node lets throw.
+/// A follower / shared audio call that Node lets throw ([`js_throw`]).
 fn ok<T>(r: Result<T, CutterError>) -> T {
     match r {
         Ok(v) => v,
-        Err(e) => panic!("{}", e.message),
+        Err(e) => js_throw(e.message),
     }
 }
 
@@ -839,7 +839,7 @@ impl Inner {
             }),
         }) {
             Ok(b) => b,
-            Err(e) => panic!("{}", e.0),
+            Err(e) => js_throw(e.0),
         };
         let mut tracks: Vec<MkvTrack> = Vec::new();
         if !slots.is_empty() {
@@ -1096,8 +1096,8 @@ impl Inner {
             slot.resume_key_pts.set(None);
         }
         ok(slot.follower.push_video(VideoSample {
-            dts: f.dts as i64,
-            cts: f.cts as i64,
+            dts: js_round(f.dts) as i64,
+            cts: js_round(f.cts) as i64,
             duration: 0,
             data: f.data,
             keyframe: f.keyframe,

@@ -14,6 +14,13 @@ pub mod types;
 
 use std::rc::Rc;
 
+/// A JS `throw` (a `RangeError` of `build_ffmpeg_args`, a follower's error, ...): unwinds with the message as a `String`
+/// payload, to the catch of the caller (`catch_unwind` of the RTMP connection, which logs `internal error`). Unlike `panic!`
+/// it does not run the panic hook, so nothing is printed to stderr (Node prints nothing for a caught exception).
+pub(crate) fn js_throw(msg: String) -> ! {
+    std::panic::resume_unwind(Box::new(msg))
+}
+
 use serde_json::json;
 
 use crate::config::{TranscodeConfig, TranscodeEncoder};

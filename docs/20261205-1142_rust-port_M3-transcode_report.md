@@ -8,7 +8,7 @@ Design: `docs/20261205-0030_rust-port_M3-design.md` §4 (the R5.13 row) and §4.
 
 - The Rust engine is the release build of `0f7239a`.
 - The Node engine is `v0.1.0` (`dist/main.js`). The Node test tooling is at `rust-port-harness` `7679fbe`.
-- The machine has 6 cores / 12 threads and FFmpeg 6.1.1 (libx264, libx265, libsvtav1, libopus).
+- The machine has 8 cores / 16 threads (6 cores / 12 threads for the engine and FFmpeg) and FFmpeg 6.1.1 (libx264, libx265, libsvtav1, libopus).
 - Load tool layout, as in P9: the tools run on CPUs 0, 1, 8 and 9. The engine and its FFmpeg children share the other 12 threads.
 
 ## 2. Differential suite, transcoded scenarios (Node A vs Rust B, speed 1)

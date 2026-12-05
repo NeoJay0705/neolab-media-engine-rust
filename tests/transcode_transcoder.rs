@@ -397,6 +397,27 @@ fn a_misaligned_follower_not_a_key_frame_at_the_segment_starts_pts_is_a_session_
     }
 }
 
+/// RO (Rust only): the FLV reader's frame times are JS numbers; with a session base that is not a whole millisecond they are
+/// not integers (e.g. 90.99999999999999 for 91), and the followers' ticks are the rounded values. A non-key frame at the
+/// segment start's PTS is reported as `misaligned` with the follower's `dts` / `pts`: 180000, not 179999 (truncated).
+#[test]
+fn a_frame_time_just_below_a_whole_tick_is_rounded_not_truncated() {
+    let t = rig();
+    t.feed_to(1500);
+    t.last().auto.set(false);
+    t.feed_to(2200); // the start at 2000 is in the followers' queues
+    let below = |ticks: i64| ticks as f64 - 1e-9; // 180000 -> 179999.999999999
+    for f in t.frames.iter().filter(|x| x.t >= 1500 && x.t <= 2000) {
+        let dts = below(f.t * 90);
+        assert!(dts < (f.t * 90) as f64 && dts as i64 == f.t * 90 - 1); // `as i64` would truncate it
+        t.last().output_at(dts, 0.0, f.t != 2000 && f.key, Some(0));
+    }
+    let m = t.misaligned.borrow();
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0].kind.as_str(), "not_keyframe");
+    assert_eq!((m[0].dts, m[0].pts), (180_000, 180_000));
+}
+
 // ---------------------------------------------------------------- D17: a restarted session's changed configuration
 
 /// transcode-transcoder.test.ts:195

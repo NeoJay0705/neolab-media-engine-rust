@@ -955,9 +955,10 @@ impl Inner {
         }
     }
 
-    /// SIGTERM now, SIGKILL after the grace period unless the process is gone.
+    /// SIGTERM now, SIGKILL after the grace period unless the process is gone. Nothing without a child (a deferred
+    /// `spawn_error`: no `close` event would ever clear the timer) or after it was reaped.
     fn terminate(self: &Rc<Self>) {
-        if self.closed.get() {
+        if self.closed.get() || self.pid.get().is_none() || self.reaped.get() {
             return;
         }
         self.kill(libc::SIGTERM);

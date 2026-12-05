@@ -920,6 +920,30 @@ async fn ro_after_failed_nothing_is_left() {
     .await;
 }
 
+/// RO: `close()` right after a spawn error that is reported later (ENOENT): no callback (Node: `close()` makes `fail` a no-op),
+/// no child to signal and so no 2 s SIGKILL timer once the deferred error has been handled.
+#[tokio::test]
+async fn ro_close_before_the_deferred_spawn_error_leaves_no_timer() {
+    let _l = lock();
+    run(10_000, async {
+        let _c = Cleanup;
+        let r = start(
+            json!({}),
+            |o| o.ffmpeg_path = "/nonexistent/ffmpeg".into(),
+            2,
+        );
+        assert_eq!(r.session.pid(), None);
+        r.session.close();
+        sleep(50).await; // the microtask ran; far less than the 2000 ms kill grace
+        assert_eq!(r.calls(), Vec::<&str>::new());
+        assert!(r.failure().is_none() && !r.done());
+        assert_eq!(evloop::active_timer_count(), 0, "active engine timers");
+        assert_eq!(evloop::timer_table_len(), 0, "timer records");
+        after_each().await;
+    })
+    .await;
+}
+
 /// RO (PD3): after `close()` plus the child's exit (SIGTERM ends it; SIGTERM ignored: the SIGKILL timer): same assertions, and
 /// the kill timer is gone.
 #[tokio::test]
