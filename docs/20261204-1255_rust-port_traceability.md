@@ -113,7 +113,7 @@ M4 (addendum `docs/20261205-1530_rust-port_M4-design.md` §3):
 
 | Test | Why |
 |---|---|
-| recorder rig: after the final index, a dropped final index and `close()`, a `Weak` to the connection state is dead, no item is held and no recorder timer is active | M4-D5: leaked connection state or timers per recorded stream are invisible to every functional test |
+| recorder rig: after the final index, a dropped final index and `close()`, the recorder holds no connection state, no item and no bytes, and no recorder timer is active | M4-D5: leaked connection state or timers per recorded stream are invisible to every functional test |
 
 ## 3. Node requirements
 
