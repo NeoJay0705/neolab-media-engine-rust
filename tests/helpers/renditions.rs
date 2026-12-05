@@ -39,7 +39,7 @@ fn cfg() -> CutterConfig {
 }
 
 /// A recorded `PipelineOutput` event (the recorder drops `init`'s `InitInfo`, like the Node rig's).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     Init { version: u32, bytes: Bytes },
     SegmentStart(PipelineSegmentStart),
@@ -66,9 +66,16 @@ pub type MisalignedCb = Box<dyn Fn(&Misalignment)>;
 #[derive(Default)]
 pub struct Rec {
     pub events: Rc<RefCell<Vec<Ev>>>,
+    /// `snap()` at the time of each `part` call (index = order among the parts).
+    pub part_snaps: Rc<RefCell<Vec<f64>>>,
+    snap: Option<Rc<dyn Fn() -> f64>>,
 }
 
-struct RecOut(Rc<RefCell<Vec<Ev>>>);
+struct RecOut(
+    Rc<RefCell<Vec<Ev>>>,
+    Rc<RefCell<Vec<f64>>>,
+    Option<Rc<dyn Fn() -> f64>>,
+);
 
 impl PipelineOutput for RecOut {
     fn init(&self, version: u32, bytes: Bytes, _info: InitInfo) {
@@ -78,6 +85,8 @@ impl PipelineOutput for RecOut {
         self.0.borrow_mut().push(Ev::SegmentStart(s));
     }
     fn part(&self, p: PipelinePart) {
+        let snap = self.2.as_ref().map_or(0.0, |f| f());
+        self.1.borrow_mut().push(snap);
         self.0.borrow_mut().push(Ev::Part(p));
     }
     fn hint(&self, h: Hint) {
@@ -96,7 +105,45 @@ impl Rec {
         self.events.borrow().clone()
     }
     fn out(&self) -> Rc<dyn PipelineOutput> {
-        Rc::new(RecOut(Rc::clone(&self.events)))
+        Rc::new(RecOut(
+            Rc::clone(&self.events),
+            Rc::clone(&self.part_snaps),
+            self.snap.clone(),
+        ))
+    }
+    /// `rec.of("part")`.
+    pub fn parts(&self) -> Vec<PipelinePart> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Part(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+    /// `rec.of("init")`: (version, bytes).
+    pub fn inits(&self) -> Vec<(u32, Bytes)> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Init { version, bytes } => Some((version, bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+    /// `rec.of("segmentStart")`.
+    pub fn segment_starts(&self) -> Vec<PipelineSegmentStart> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::SegmentStart(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+    /// `rec.of("end").length`.
+    pub fn end_count(&self) -> usize {
+        self.events().iter().filter(|e| e.is_end()).count()
     }
 }
 
@@ -209,7 +256,12 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(configs: Configs) -> Rig {
-        let audio = Rc::new(SharedAudio::new(AudioMode::Source));
+        Self::new_with(configs, AudioMode::Source, false)
+    }
+
+    /// `new Rig({ configs, mode, canStart })`; `can_start_needs_audio`: `canStart: (r) => r.audio.configured`.
+    pub fn new_with(configs: Configs, mode: AudioMode, can_start_needs_audio: bool) -> Rig {
+        let audio = Rc::new(SharedAudio::new(mode));
         audio.format.set(AudioFormat {
             rate: AUDIO_RATE,
             frame_samples: AUDIO_FRAME,
@@ -219,7 +271,10 @@ impl Rig {
             segment_target_ticks: SEG,
             max_segment_ticks: MAX,
             now: Box::new(|| NOW),
-            can_start: Box::new(|| true),
+            can_start: {
+                let a = Rc::clone(&audio);
+                Box::new(move || !can_start_needs_audio || a.configured.get())
+            },
         }));
         let commands: Rc<RefCell<Vec<SchedulerCommand>>> = Rc::default();
         let c2 = Rc::clone(&commands);
@@ -265,7 +320,11 @@ impl Rig {
         report_disc_before: bool,
         on_misaligned: Option<MisalignedCb>,
     ) -> Node {
-        let rec = Rc::new(Rec::default());
+        let a2 = Rc::clone(audio);
+        let rec = Rc::new(Rec {
+            snap: Some(Rc::new(move || a2.covered_ticks())),
+            ..Rec::default()
+        });
         let misaligned: Rc<RefCell<Vec<Misalignment>>> = Rc::default();
         let m2 = Rc::clone(&misaligned);
         let sch = Rc::clone(scheduler);
@@ -300,6 +359,11 @@ impl Rig {
 
     /// A delayed follower: subscribed to the scheduler now (it follows from the next `start`).
     pub fn add_follower(&self, delay: i64) -> Node {
+        self.add_follower_with(delay, None)
+    }
+
+    /// `addFollower(delay, onMisaligned)`.
+    pub fn add_follower_with(&self, delay: i64, on_misaligned: Option<MisalignedCb>) -> Node {
         let n = Self::node(
             &self.scheduler,
             &self.audio,
@@ -308,7 +372,7 @@ impl Rig {
             true,
             delay,
             true,
-            None,
+            on_misaligned,
         );
         let r = n.r.clone();
         let _ = self.scheduler.subscribe(
@@ -349,8 +413,9 @@ impl Rig {
         audio: &SharedAudio,
         primary: &RenditionPipeline,
         f: &Frame,
+        with_audio: Option<bool>,
     ) {
-        if audio.mode.get() == AudioMode::Source {
+        if with_audio.unwrap_or(audio.mode.get() == AudioMode::Source) {
             audio.push(audio_at(f.t)).unwrap();
         }
         let v = video(f);
@@ -368,6 +433,11 @@ impl Rig {
 
     /// The primary's frames at their wall time.
     pub fn feed_primary(&self, frames: &[Frame]) {
+        self.feed_primary_audio(frames, None);
+    }
+
+    /// `feedPrimary(frames, { audio })`.
+    pub fn feed_primary_audio(&self, frames: &[Frame], audio: Option<bool>) {
         for f in frames {
             let (s, a, p, f) = (
                 Rc::clone(&self.scheduler),
@@ -378,19 +448,37 @@ impl Rig {
             self.push(
                 f.wall,
                 1,
-                Box::new(move || Self::primary_frame(&s, &a, &p, &f)),
+                Box::new(move || Self::primary_frame(&s, &a, &p, &f, audio)),
             );
         }
     }
 
     /// `node`'s own input: every frame, `node.delay` ms after the primary receives it.
     pub fn feed(&self, node: &Node, frames: &[Frame]) {
+        self.feed_with(node, frames, |_| true, |v, _| Some(v));
+    }
+
+    /// `feed(node, frames, pick, mutate)`: `mutate` may change a frame (a copy) or drop it.
+    pub fn feed_with(
+        &self,
+        node: &Node,
+        frames: &[Frame],
+        pick: impl Fn(&Frame) -> bool,
+        mutate: impl Fn(VideoSample, &Frame) -> Option<VideoSample> + Clone + 'static,
+    ) {
         for f in frames {
-            let (r, f) = (node.r.clone(), *f);
+            if !pick(f) {
+                continue;
+            }
+            let (r, f, m) = (node.r.clone(), *f, mutate.clone());
             self.push(
                 f.wall + node.delay,
                 2,
-                Box::new(move || r.push_video(video(&f)).unwrap()),
+                Box::new(move || {
+                    if let Some(v) = m(video(&f), &f) {
+                        r.push_video(v).unwrap();
+                    }
+                }),
             );
         }
     }
@@ -444,4 +532,72 @@ pub fn replay(out: &dyn PipelineOutput, events: &[Ev], info: &InitInfo, from: us
     for e in &events[from..to] {
         apply_ev(out, e, info);
     }
+}
+
+// ---- segments / partVideoDts ----
+
+/// Facts of a recorded output, per segment (`SegInfo`).
+#[derive(Clone, Debug)]
+pub struct SegInfo {
+    pub msn: u64,
+    pub discontinuity: bool,
+    pub program_date_time: i64,
+    pub disc_before: Option<u64>,
+    /// Video DTS (ticks) of the first media part's first sample; `None` for a gap-only segment.
+    pub start_pts: Option<i64>,
+    pub parts: Vec<PipelinePart>,
+    pub gap_parts: usize,
+    pub duration_sec: Option<f64>,
+    pub gap: bool,
+}
+
+pub fn segments(r: &Rec) -> Vec<SegInfo> {
+    let mut out: Vec<SegInfo> = Vec::new();
+    for e in r.events() {
+        match e {
+            Ev::SegmentStart(s) => out.push(SegInfo {
+                msn: s.msn,
+                discontinuity: s.discontinuity,
+                program_date_time: s.program_date_time,
+                disc_before: s.disc_before,
+                start_pts: None,
+                parts: Vec::new(),
+                gap_parts: 0,
+                duration_sec: None,
+                gap: false,
+            }),
+            Ev::Part(p) if !out.is_empty() => {
+                let cur = out.last_mut().unwrap();
+                if p.gap {
+                    cur.gap_parts += 1;
+                } else if cur.start_pts.is_none() {
+                    cur.start_pts = Some(
+                        super::moof::parse_moof(&p.bytes)
+                            .iter()
+                            .find(|t| t.track_id == 1)
+                            .unwrap()
+                            .base_dts,
+                    );
+                }
+                cur.parts.push(p);
+            }
+            Ev::SegmentEnd(s) if !out.is_empty() => {
+                let cur = out.last_mut().unwrap();
+                cur.duration_sec = Some(s.duration_sec);
+                cur.gap = s.gap;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Video DTS (ticks) of every sample of a media part.
+pub fn part_video_dts(p: &PipelinePart) -> Vec<i64> {
+    super::moof::sample_dts(
+        super::moof::parse_moof(&p.bytes)
+            .iter()
+            .find(|t| t.track_id == 1)
+            .unwrap(),
+    )
 }

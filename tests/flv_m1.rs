@@ -1,11 +1,8 @@
-//! RO: the M1 rules of `src/media/flv.rs` (design §5, until M3) and the Node-vs-Rust comparison of the H.264 + AAC parsers.
+//! RO: the Node-vs-Rust comparison of the legacy H.264 + AAC parsers (M1). The Rust-only M1 rules (enhanced packets and legacy
+//! HEVC are `unsupported_video_codec`, ExAudioTagHeader is `unsupported_audio_codec`) ended with M3-T1: `flv` is ported in
+//! full, and the E-RTMP parsers are compared with Node in `tests/ertmp_node.rs` and covered by `tests/ertmp_parse.rs`.
 //!
-//! Rust-only rules (Node accepts all of these):
-//! - an enhanced video header (`IsExHeader`, FourCC `avc1` / `hvc1` / `av01`, multitrack, metadata, command) and legacy HEVC
-//!   (codec id 12) give `MediaError("unsupported_video_codec")`;
-//! - ExAudioTagHeader (sound format 9, FourCC `mp4a` / `Opus` / ...) gives `MediaError("unsupported_audio_codec")`.
-//!
-//! Comparisons: everything else is compared with what the Node engine's built modules (`$NODE_ENGINE_DIR/dist/media/{flv,avc,aac}.js`)
+//! Comparisons: everything is compared with what the Node engine's built modules (`$NODE_ENGINE_DIR/dist/media/{flv,avc,aac}.js`)
 //! return for the same bytes, obtained by one `node` subprocess per test: `parseVideoTag`, `parseAudioTag`,
 //! `parseVideoMessage`, `parseAudioMessage`, `parseAvcC`, `parseAudioSpecificConfig`, for legacy H.264 config / frame /
 //! end-of-sequence / command-frame, legacy AAC config / frame, legacy MP3 (sound format 2), every video / audio tag of the H.264
@@ -78,10 +75,11 @@ fn audio_tag_json(r: &Result<AudioTag, MediaError>) -> Value {
     match r {
         Err(e) => err_json(e),
         Ok(AudioTag::Config { config }) => audio_config_json(config),
-        Ok(AudioTag::Frame { data }) => {
+        Ok(AudioTag::Frame { data, .. }) => {
             json!({ "kind": "frame", "len": data.len(), "sha": sha(data) })
         }
-        Ok(AudioTag::Ignore) => json!({ "kind": "ignore" }),
+        Ok(AudioTag::SourceConfig { .. }) => json!({ "kind": "source_config" }),
+        Ok(AudioTag::Ignore { .. }) => json!({ "kind": "ignore" }),
     }
 }
 
@@ -239,184 +237,6 @@ fn compare(cases: &[Case]) -> usize {
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(node_dir()).join("test/fixtures").join(name)
-}
-
-fn bytes(b: &[u8]) -> Bytes {
-    Bytes::copy_from_slice(b)
-}
-
-fn err_detail<T: std::fmt::Debug>(r: Result<T, MediaError>) -> String {
-    r.expect_err("an error").detail
-}
-
-// ---- Rust-only M1 rules ----
-
-fn video_err(body: &[u8]) -> String {
-    let b = bytes(body);
-    let direct = err_detail(parse_video_tag(&b, None));
-    let ctx = VideoContext {
-        codec: VideoCodec::Avc1,
-        nal_length_size: Some(4),
-    };
-    assert_eq!(err_detail(parse_video_tag(&b, Some(&ctx))), direct);
-    let msg = err_detail(parse_video_message(&b, None));
-    assert_eq!(msg, direct, "parseVideoMessage");
-    direct
-}
-
-fn audio_err(body: &[u8]) -> String {
-    let b = bytes(body);
-    let direct = err_detail(parse_audio_tag(&b, None));
-    assert_eq!(
-        err_detail(parse_audio_message(&b, None)),
-        direct,
-        "parseAudioMessage"
-    );
-    direct
-}
-
-/// An enhanced video packet: `b0 = 0x80 | frameType << 4 | packetType`, FourCC, data.
-fn enhanced_video(frame_type: u8, packet_type: u8, fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut v = vec![0x80 | (frame_type << 4) | packet_type];
-    v.extend_from_slice(fourcc);
-    v.extend_from_slice(data);
-    v
-}
-
-/// RO: enhanced video packets (FourCC `avc1`, `hvc1`, `av01`; every packet type) are `unsupported_video_codec` (E-RTMP is M3).
-#[test]
-fn enhanced_video_header_is_unsupported_video_codec() {
-    let avcc = {
-        let tags = read_flv(&fixture("h264_8_854x480.flv"));
-        let t = tags.iter().find(|t| t.kind == 9).unwrap();
-        t.body[5..].to_vec()
-    };
-    let mut n = 0;
-    for fourcc in [b"avc1", b"hvc1", b"av01"] {
-        // SequenceStart (0) with a real avcC, CodedFrames (1: SI24 cts + NAL), SequenceEnd (2), CodedFramesX (3), Metadata (4)
-        for (frame_type, packet_type, data) in [
-            (1u8, 0u8, avcc.clone()),
-            (1, 1, vec![0, 0, 0, 0, 0, 0, 2, 0x65, 0x88]),
-            (2, 1, vec![0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]),
-            (1, 2, vec![]),
-            (1, 3, vec![0, 0, 0, 2, 0x65, 0x88]),
-            (1, 4, vec![0x02, 0, 0]),
-        ] {
-            let body = enhanced_video(frame_type, packet_type, fourcc, &data);
-            assert_eq!(
-                video_err(&body),
-                "unsupported_video_codec",
-                "{}",
-                hex(&body)
-            );
-            n += 1;
-        }
-        // command frame, multitrack (packet type 6), ModEx (7)
-        for body in [
-            enhanced_video(5, 0, fourcc, &[0]),
-            enhanced_video(1, 6, fourcc, &[0x00, 0, 0, 0, 0]),
-            enhanced_video(1, 7, fourcc, &[0, 0, 0, 0]),
-        ] {
-            assert_eq!(
-                video_err(&body),
-                "unsupported_video_codec",
-                "{}",
-                hex(&body)
-            );
-            n += 1;
-        }
-    }
-    // the IsExHeader bit alone, and a body of one byte: the header decides, not the length of the rest
-    assert_eq!(video_err(&[0x90]), "unsupported_video_codec");
-    assert_eq!(video_err(&[0x80]), "unsupported_video_codec");
-    // an empty body is malformed as in Node (checked before IsExHeader)
-    assert_eq!(video_err(&[]), "malformed_tag");
-    // real enhanced fixtures of the Node repository (HEVC, AV1: FFmpeg 6.1 FLV muxer)
-    for name in [
-        "hevc_8_1080p.flv",
-        "hevc_pq.flv",
-        "hevc_sar_gop_bt709.flv",
-        "av1_8_1080p.flv",
-        "av1_pq.flv",
-    ] {
-        let mut seen = 0;
-        for t in read_flv(&fixture(name)).iter().filter(|t| t.kind == 9) {
-            assert_eq!(video_err(&t.body), "unsupported_video_codec", "{name}");
-            seen += 1;
-            n += 1;
-        }
-        assert!(seen > 0, "{name}");
-    }
-    assert!(n > 20);
-}
-
-/// RO: a legacy codec-id-12 (HEVC) tag is `unsupported_video_codec`, for every frame type and packet type (the command frame
-/// included, which Node would ignore).
-#[test]
-fn legacy_hevc_codec_id_12_is_unsupported_video_codec() {
-    for frame_type in 0u8..=5 {
-        for packet_type in 0u8..=3 {
-            let body = [
-                (frame_type << 4) | 12,
-                packet_type,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                2,
-                0x26,
-                0x01,
-            ];
-            assert_eq!(
-                video_err(&body),
-                "unsupported_video_codec",
-                "{}",
-                hex(&body)
-            );
-        }
-    }
-    // other legacy codec ids keep Node's error
-    for id in [0u8, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15] {
-        assert_eq!(
-            video_err(&[0x10 | id, 0, 0, 0, 0, 0]),
-            "unsupported_video_codec"
-        );
-    }
-}
-
-/// RO: ExAudioTagHeader (sound format 9): `mp4a`, `Opus` (and the other enhanced FourCCs) are `unsupported_audio_codec`.
-#[test]
-fn enhanced_audio_header_is_unsupported_audio_codec() {
-    let asc = [0x12u8, 0x10];
-    let mut n = 0;
-    for fourcc in [b"mp4a", b"Opus", b"fLaC", b"ac-3", b"ec-3", b".mp3"] {
-        // b0 = 9 << 4 | packetType: SequenceStart (0), CodedFrames (1), SequenceEnd (2), MultichannelConfig (4), Multitrack (5), ModEx (7)
-        for packet_type in [0u8, 1, 2, 4, 5, 7] {
-            let mut body = vec![0x90 | packet_type];
-            body.extend_from_slice(fourcc);
-            body.extend_from_slice(&asc);
-            assert_eq!(
-                audio_err(&body),
-                "unsupported_audio_codec",
-                "{}",
-                hex(&body)
-            );
-            n += 1;
-        }
-    }
-    // an `Opus` SequenceStart with a real OpusHead
-    let mut body = vec![0x90];
-    body.extend_from_slice(b"Opus");
-    body.extend_from_slice(b"OpusHead");
-    body.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xbb, 0, 0, 0, 0, 0]);
-    assert_eq!(audio_err(&body), "unsupported_audio_codec");
-    // the header alone
-    assert_eq!(audio_err(&[0x90]), "unsupported_audio_codec");
-    // an empty body is malformed as in Node
-    assert_eq!(audio_err(&[]), "malformed_tag");
-    assert!(n > 20);
 }
 
 // ---- comparisons with Node ----
@@ -824,7 +644,7 @@ fn parse_avcc_and_parse_audio_specific_config_equal_node() {
 }
 
 /// Seeded random and mutated video / audio tag bodies (legacy H.264 / AAC / other sound formats) with the contexts a connection
-/// has: Rust equals Node. Enhanced headers and codec id 12 are not compared (Rust-only rule above) but must give the M1 error.
+/// has: Rust equals Node (since M3-T1 the random first byte also produces enhanced headers and codec id 12, compared as well).
 #[test]
 fn video_and_audio_tag_fuzz_equals_node() {
     let mut rng = Rng(0x5eed_0002);
@@ -889,8 +709,6 @@ fn video_and_audio_tag_fuzz_equals_node() {
         }),
     ];
     let mut cases: Vec<Case> = Vec::new();
-    let mut rust_only_video = 0;
-    let mut rust_only_audio = 0;
     for _ in 0..4000 {
         let pick = rng.below(vbases.len());
         let mut body = mutate(&mut rng, &vbases[pick]);
@@ -902,14 +720,6 @@ fn video_and_audio_tag_fuzz_equals_node() {
             }
         }
         let ctx = ctxs[rng.below(ctxs.len())];
-        let enhanced_or_hevc = !body.is_empty() && (body[0] & 0x80 != 0 || (body[0] & 0x0f) == 12);
-        if enhanced_or_hevc {
-            // not comparable with Node (Node parses these); the M1 rule applies
-            let r = parse_video_tag(&Bytes::from(body), ctx.as_ref());
-            assert_eq!(r.unwrap_err().detail, "unsupported_video_codec");
-            rust_only_video += 1;
-            continue;
-        }
         if rng.below(4) == 0 {
             cases.push(Case::VideoMsg(body, ctx));
         } else {
@@ -925,12 +735,6 @@ fn video_and_audio_tag_fuzz_equals_node() {
                 body[1] = rng.below(3) as u8;
             }
         }
-        if !body.is_empty() && body[0] >> 4 == 9 {
-            let r = parse_audio_tag(&Bytes::from(body), None);
-            assert_eq!(r.unwrap_err().detail, "unsupported_audio_codec");
-            rust_only_audio += 1;
-            continue;
-        }
         if rng.below(4) == 0 {
             cases.push(Case::AudioMsg(body));
         } else {
@@ -942,11 +746,10 @@ fn video_and_audio_tag_fuzz_equals_node() {
     let count = |k: &str| kinds.iter().filter(|r| r["kind"] == k).count();
     let errs = kinds.iter().filter(|r| r.get("error").is_some()).count();
     eprintln!(
-        "tag fuzz: {n} comparisons equal (config {}, frame {}, ignore {}, errors {errs}); {rust_only_video} video / {rust_only_audio} audio inputs with an M1-rule result (Rust-only)",
+        "tag fuzz: {n} comparisons equal (config {}, frame {}, ignore {}, errors {errs})",
         count("config"),
         count("frame"),
         count("ignore")
     );
     assert!(count("config") > 50 && count("frame") > 500 && errs > 500);
-    assert!(rust_only_video > 100 && rust_only_audio > 50);
 }

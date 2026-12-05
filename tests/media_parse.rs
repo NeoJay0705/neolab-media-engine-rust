@@ -1,7 +1,6 @@
 //! RT: translation of `test/media-parse.test.ts` of the Node engine (9 `it` cases: 3 in "SPS / AudioSpecificConfig parsing", 6
 //! in "V10 media-level protocol errors"; none templated). Each doc comment gives the exact Node title and its line.
-//!
-//! One case differs by the M1 flv rule (design §5, tasks T5a): see `enhanced_rtmp_is_ex_header_is_parsed_since_p9a…`.
+//! The M1 deviation of the Enhanced-RTMP case (line 44) ended with the E-RTMP port in M3-T1: it has Node's expected value.
 
 mod helpers;
 
@@ -86,16 +85,12 @@ fn unsupported_video_codec_id() {
 }
 
 /// `media-parse.test.ts:44` "Enhanced-RTMP IsExHeader is parsed since P9a (design D1); a truncated hvc1 CodedFrames packet is malformed"
-///
-/// DEVIATION (M1 flv rule, design §5 and `src/media/flv.rs`): Node answers `malformed_tag` because it parses the enhanced header;
-/// the M1 engine rejects every enhanced video header with `unsupported_video_codec` (the connection ends as `protocol_error`
-/// either way). Same input; the expected value is the M1 one. The Node value returns with the E-RTMP port in M3.
 #[test]
 fn enhanced_rtmp_is_ex_header_is_parsed_since_p9a_design_d1_a_truncated_hvc1_coded_frames_packet_is_malformed()
  {
     assert_eq!(
         failing(|s| video(s, 0, &[0x91, 0x68, 0x76, 0x63, 0x31])),
-        ["unsupported_video_codec"] // Node: ["malformed_tag"]
+        ["malformed_tag"]
     );
 }
 

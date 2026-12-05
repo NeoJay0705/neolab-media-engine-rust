@@ -2,8 +2,10 @@
 //! segment decisions are the connection's `Scheduler`'s; the primary output is a synchronous `RenditionPipeline` following
 //! its commands.
 //!
-//! M1 scope (design §5): H.264 + AAC. Every path that exists only for multitrack video, non-AAC source audio (`srcaudio`)
-//! or a running transcoder is cut and marked `// M3:` with the Node lines it replaces. The T2 plan call is ported in full;
+//! M1 scope (design §5): H.264 + AAC (M3-T1: `flv` parses E-RTMP; single-track enhanced video and enhanced `mp4a` flow through
+//! here because the pipeline is codec-agnostic). Every path that exists only for multitrack video, non-AAC source audio
+//! (`srcaudio`) or a running transcoder is cut and marked `// M3:` (M3-T2 for the tag variants `flv` now produces) with the Node
+//! lines it replaces. The T2 plan call is ported in full;
 //! where a plan has work, M1 behaves as Node does with `transcode.encoder: none` (the placeholder transcoder factory of
 //! `node:src/transcode/index.ts:19-26`: it logs and produces nothing).
 //!
@@ -189,6 +191,8 @@ pub struct PipelineSink {
     audio_next_dts: Cell<Option<i64>>,
     /// T2 ran.
     planned: Cell<bool>,
+    /// pipeline.ts:134 `mcChannels`: the channel count of the last MultichannelConfig packet (context of the audio parser).
+    mc_channels: Cell<Option<u32>>,
 }
 
 /// Creates the pipeline of one connection (`createMediaPipeline`).
@@ -304,12 +308,13 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
         active_frame_samples: Cell::new(1024),
         audio_next_dts: Cell::new(None),
         planned: Cell::new(false),
+        mc_channels: Cell::new(None),
     }
 }
 
 impl PipelineSink {
     /// True once the input sent a Multitrack video packet (E-RTMP, P9 D11, R3.19).
-    /// M3: pipeline.ts:262,334 `multitrack` is set from `parseVideoMessage`; the M1 `flv` rejects enhanced headers, so never.
+    /// M3-T2: pipeline.ts:262,334 `multitrack` is set from `parseVideoMessage`; not set yet (see `on_video_tag`).
     pub fn is_multitrack(&self) -> bool {
         false
     }
@@ -437,15 +442,20 @@ impl PipelineSink {
     fn on_video_tag(&self, ts: u32, payload: &Bytes) -> Result<(), PipelineError> {
         let ctx = self.video.borrow().as_ref().map(VideoContext::from);
         let msg = parse_video_message(payload, Some(&|id| if id == 0 { ctx } else { None }))?;
-        // M3: pipeline.ts:334-345 `msg.multitrack` and the extra tracks (`onSecondaryTag`, `removeTrack`); M1 messages have
-        // track 0 only.
+        // M3-T2: pipeline.ts:334-345 `if (msg.multitrack) multitrack = true` and, for every track other than 0, its
+        // `TrackState`, `removeTrack(st, r.error.detail)` on a track error and `onSecondaryTag(st, ts, r.tag)` (follower,
+        // held frames, backlog removal). Until then the tracks other than 0 of a Multitrack packet are skipped, errors in
+        // their packets included, and `multitrack` stays false (the plan sees a single-track stream).
         for r in msg.tracks {
+            if r.track_id != 0 {
+                continue;
+            }
             self.on_primary_tag(ts, r.result?)?;
         }
         Ok(())
     }
 
-    // M3: pipeline.ts:311-330 `onSecondaryTag` (track frames and configurations).
+    // M3-T2: pipeline.ts:311-330 `onSecondaryTag` (track frames and configurations).
 
     fn on_primary_tag(&self, ts: u32, tag: VideoTag) -> Result<(), PipelineError> {
         match tag {
@@ -556,11 +566,10 @@ impl PipelineSink {
 
     fn on_audio_tag(&self, ts: u32, payload: &Bytes) -> Result<(), PipelineError> {
         // Only audio track 0 is used; other tracks are ignored, errors in their packets included (R3.19).
-        // M3: pipeline.ts:404 `{ channelCount: mcChannels }` (the last MultichannelConfig); M1 has no multichannel packets.
         let msg = parse_audio_message(
             payload,
             Some(&AudioParseContext {
-                channel_count: None,
+                channel_count: self.mc_channels.get(),
             }),
         )?;
         for r in msg.tracks {
@@ -572,13 +581,19 @@ impl PipelineSink {
         Ok(())
     }
 
-    // M3: pipeline.ts:411-426 `onSourceAudio` (a source audio configuration: Opus / FLAC SequenceStart, AC-3 first frame;
-    // with `transcode.encoder: none` it is `unsupported_audio_codec`, which the M1 `flv` already gives).
+    // M3-T2: pipeline.ts:411-426 `onSourceAudio` (a source audio configuration: Opus / FLAC SequenceStart, AC-3 first frame):
+    // `sameSourceAudio`, `srcAudio`, `audio = null` / `primary.setConfigs(video, null)` when AAC was seen before,
+    // `transcoder.sourceAudio`, `aacAwait`, `scheduler.sourceDiscontinuity("config")`. Until then every source audio
+    // configuration and frame is `unsupported_audio_codec`, as Node gives with `audioTranscodeEnabled === false`
+    // (pipeline.ts:412, `transcode.encoder: none`).
+    fn unsupported_source_audio() -> PipelineError {
+        PipelineError::Media(MediaError::new("unsupported_audio_codec"))
+    }
 
     fn on_primary_audio(&self, ts: u32, tag: AudioTag) -> Result<(), PipelineError> {
         match tag {
             AudioTag::Config { config } => {
-                // M3: pipeline.ts:429-430 `if (transcodeAudio === true) throw audio_codec_change`; `srcAudio = null`.
+                // M3-T2: pipeline.ts:429-430 `if (transcodeAudio === true) throw audio_codec_change`; `srcAudio = null`.
                 let same = self
                     .audio
                     .borrow()
@@ -590,13 +605,30 @@ impl PipelineSink {
                 }
                 Ok(())
             }
-            // M3: pipeline.ts:436-439 `source_config`.
-            AudioTag::Ignore => {
-                // M3: pipeline.ts:441-450 enhanced SequenceEnd / MultichannelConfig: never reaches the timeline.
+            // M3-T2: pipeline.ts:436-439 `source_config` -> `onSourceAudio(tag.config)`.
+            AudioTag::SourceConfig { .. } => Err(Self::unsupported_source_audio()),
+            AudioTag::Ignore {
+                channel_count,
+                source,
+            } => {
+                // enhanced SequenceEnd / MultichannelConfig: never reaches the timeline
+                if source.is_some() {
+                    return Err(Self::unsupported_source_audio()); // transcode.encoder none
+                }
+                if let Some(n) = channel_count {
+                    self.mc_channels.set(Some(n)); // pipeline.ts:446 `mcChannels = n`
+                }
+                // M3-T2: pipeline.ts:447 `if (srcAudio?.synthesized === true && srcAudio.channels !== n)
+                // onSourceAudio(synthesizeOpusHead(n))`. `srcAudio` is never set before M3-T2 (source audio is rejected).
                 Ok(())
             }
-            AudioTag::Frame { data } => {
-                // M3: pipeline.ts:451-460 a frame of source audio (`tag.source`), and :461 `transcodeAudio === true`.
+            AudioTag::Frame { data, source } => {
+                // M3-T2: pipeline.ts:451-460 a frame of source audio: `onSourceAudio(config)` / codec switch check /
+                // `timeline.map("audio")` / `transcoder.pushAudio`; and :461 `transcodeAudio === true` ->
+                // `audio_codec_change`.
+                if source.is_some() {
+                    return Err(Self::unsupported_source_audio()); // transcode.encoder none (R3.18)
+                }
                 let t = self.timeline.borrow_mut().map(Track::Audio, ts);
                 if t.kind == TimelineKind::Jump {
                     self.on_jump();

@@ -1,16 +1,18 @@
-//! Media parsing and cutting (design §5: H.264 + AAC path in its final state). `rendition` and `pipeline` follow in T5b;
-//! `hevc`, `av1`, `srcaudio` and the E-RTMP parts of `flv` are M3.
+//! Media parsing and cutting (design §5; M3: `hevc`, `av1`, `srcaudio` and the E-RTMP parts of `flv`).
 
 pub mod aac;
+pub mod av1;
 pub mod avc;
 pub mod bits;
 pub mod cutter;
 pub mod errors;
 pub mod flv;
 pub mod fmp4;
+pub mod hevc;
 pub mod pipeline;
 pub mod rendition;
 pub mod scheduler;
+pub mod srcaudio;
 pub mod timeline;
 
 /// `Math.round(x)`: the nearest integer, ties toward +Infinity (Rust's `f64::round` rounds ties away from zero).
