@@ -205,7 +205,11 @@ impl Future for CloseWait {
         if self.0.done.get() {
             Poll::Ready(())
         } else {
-            self.0.wakers.borrow_mut().push(cx.waker().clone());
+            let mut wakers = self.0.wakers.borrow_mut();
+            if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                wakers.push(cx.waker().clone());
+            }
+            drop(wakers);
             Poll::Pending
         }
     }
@@ -431,15 +435,14 @@ impl Recorder {
 
     /// D11. Calling it again returns the same result.
     pub fn close(&self, timeout_ms: u64) -> CloseWait {
+        let tick;
         let shared = {
             let mut st = self.st.borrow_mut();
             if let Some(p) = &st.close_promise {
                 return CloseWait(Rc::clone(p));
             }
             st.closing = true;
-            if let Some(t) = st.tick_timer.take() {
-                evloop::clear_timeout(t);
-            }
+            tick = st.tick_timer.take();
             let shared = Rc::new(CloseShared {
                 done: Cell::new(false),
                 wakers: RefCell::new(Vec::new()),
@@ -447,6 +450,9 @@ impl Recorder {
             st.close_promise = Some(Rc::clone(&shared));
             shared
         };
+        if let Some(t) = tick {
+            evloop::clear_timeout(t);
+        }
         let keys: Vec<u64> = self.st.borrow().conns.keys().copied().collect();
         for ckey in keys {
             let visible = match self.st.borrow().conns.get(&ckey) {
@@ -841,29 +847,26 @@ impl Recorder {
     /// D6.
     fn failed(&self, id: u64, err: &str) {
         // The attempt is over: free its slot now (`release` frees the slot of an in-flight item only).
-        {
+        let (key, failures, first_at) = {
             let mut st = self.st.borrow_mut();
             let Some(it) = st.items.get_mut(&id) else {
                 return;
             };
             it.state = ItemState::Backoff;
             it.failures += 1;
+            let info = (
+                it.key.clone(),
+                it.failures,
+                it.first_at.expect("first attempt"),
+            );
             st.inflight -= 1;
-        }
+            info
+        };
         if let Some(f) = &self.o.on_upload_failure {
             // a metric callback must not break the queue
             let _ = catch_unwind(AssertUnwindSafe(|| f()));
         }
         let now = (self.now)();
-        let (key, failures, first_at) = {
-            let st = self.st.borrow();
-            let it = &st.items[&id];
-            (
-                it.key.clone(),
-                it.failures,
-                it.first_at.expect("first attempt"),
-            )
-        };
         let limit = first_at + self.o.recording.retry_timeout_ms as i64;
         self.warn(
             "recording: upload failed",
@@ -1217,10 +1220,10 @@ impl Recorder {
             c.index = None;
             if status == "dropped" && !take.final_ {
                 // The entries go into the next index (new seq).
-                let mut inits = take.inits.clone();
+                let mut inits = take.inits;
                 inits.append(&mut c.pending_inits);
                 c.pending_inits = inits;
-                let mut segs = take.segs.clone();
+                let mut segs = take.segs;
                 segs.append(&mut c.pending_segs);
                 c.pending_segs = segs;
             }
