@@ -46,7 +46,8 @@ use crate::rtmp::lifecycle::{LifecycleObserver, Snapshot};
 use crate::rtmp::server::{RtmpServer, RtmpServerOptions, create_rtmp_server};
 use crate::rtmp::sink::{CloseReason, IngestInfo, MediaSink, SinkControl, SinkError, SinkFactory};
 use crate::tls::load_all_tls;
-use crate::transcode::create_transcode_capacity;
+use crate::transcode::types::TranscoderFactory;
+use crate::transcode::{create_transcode_capacity, placeholder_transcoder_factory};
 
 /// Objects that Node's closures reach before they exist; filled once by `run`.
 #[derive(Default)]
@@ -284,19 +285,25 @@ fn on_process_signal(kind: SignalKind, handler: impl Fn() + 'static) -> Result<(
     Ok(())
 }
 
-fn make_sink_factory(config: Rc<Config>, logger: Logger, store: HlsStore) -> SinkFactory {
+fn make_sink_factory(
+    config: Rc<Config>,
+    logger: Logger,
+    store: HlsStore,
+    factory: TranscoderFactory,
+) -> SinkFactory {
     Rc::new(
         move |info: IngestInfo, ctl: SinkControl| -> Result<Rc<dyn MediaSink>, SinkError> {
             // M4: `if (info.record === true) recorder?.track(connectionId, streamId)` (main.ts:99), before the pipeline can
             // produce changes.
             let output = store.output(&info.connection_id, &info.stream_id);
-            // `pipelineTranscode(transcode, info)` (transcode/index.ts:49); M3: also `factory: rt.factory`.
+            // `pipelineTranscode(transcode, info)` (transcode/index.ts:49).
             let transcode = info.transcode.map(|t| PipelineTranscode {
                 connection_id: info.connection_id.clone(),
                 stream_id: info.stream_id.clone(),
                 config: config.transcode.clone(),
                 ladder: t.ladder,
                 lease: t.lease,
+                factory: Rc::clone(&factory),
             });
             let child = logger.child(&[
                 ("connectionId", json!(info.connection_id)),
@@ -342,6 +349,9 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
     // M3: `createTranscodeRuntime` also builds the probe and the transcoder factory (hooks `failure` / `restart` into the
     // metrics); M1 has the capacity only (`encoder: none` is the only accepted value).
     let transcode_capacity = create_transcode_capacity(&config.transcode);
+    // `createTranscodeRuntime`'s `factory`: `encoder: none` (the only accepted value until M3-T3) is the placeholder
+    // (transcode/index.ts:44).
+    let transcode_factory: TranscoderFactory = placeholder_transcoder_factory();
     if config.http.shield_secret.is_none() {
         logger.warn(
             "http.shieldSecret is not set: the Shield credential check is disabled",
@@ -472,7 +482,12 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         config.node_id.clone(),
         boot_id.clone(),
         logger.clone(),
-        make_sink_factory(Rc::clone(&config), logger.clone(), store.clone()),
+        make_sink_factory(
+            Rc::clone(&config),
+            logger.clone(),
+            store.clone(),
+            Rc::clone(&transcode_factory),
+        ),
     );
     rtmp_opts.credentials = Some(Rc::clone(&credentials));
     rtmp_opts.tls = tls.rtmps;

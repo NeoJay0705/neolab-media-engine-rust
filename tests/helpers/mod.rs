@@ -3,9 +3,13 @@
 //! server run as a subprocess (`hook_server`). T5a adds `media` (`test/helpers/media.ts`: `readFlv`, `ffmpegFlv`) and `node` (one
 //! `node` subprocess that runs the Node engine's built modules for the Rust-only comparison tests). T5b adds the pipeline
 //! recorder / `digest` / `feed` / ffprobe helpers to `media`, `moof` (`test/helpers/moof.ts`) and `codec_vectors` (`fixture`).
+//! M3-T2 adds `e2e` (`startFull`), `multitrack`, `audio_source` and `fake_transcoder`.
 #![allow(dead_code)]
 
+pub mod audio_source;
 pub mod codec_vectors;
+pub mod e2e;
+pub mod fake_transcoder;
 pub mod harness;
 pub mod hls;
 pub mod hlsops;
@@ -13,6 +17,7 @@ pub mod hook_server;
 pub mod media;
 pub mod metadata;
 pub mod moof;
+pub mod multitrack;
 pub mod node;
 pub mod nodehttp;
 pub mod prom;

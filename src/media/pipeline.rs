@@ -1,30 +1,29 @@
 //! Port of `node:src/media/pipeline.ts`: FLV tags -> fMP4 init / parts / segments (design §5, §6.1, §6.4). P9 D7/D8: the
 //! segment decisions are the connection's `Scheduler`'s; the primary output is a synchronous `RenditionPipeline` following
-//! its commands.
+//! its commands. Ported in full (M3-T2): multitrack video tracks (P9 D11), source audio other than AAC and transcoded audio
+//! (D18), the T2 plan call with the transcoder factory call (D19, D20) and the close order.
 //!
-//! M1 scope (design §5): H.264 + AAC (M3-T1: `flv` parses E-RTMP; single-track enhanced video and enhanced `mp4a` flow through
-//! here because the pipeline is codec-agnostic). Every path that exists only for multitrack video, non-AAC source audio
-//! (`srcaudio`) or a running transcoder is cut and marked `// M3:` (M3-T2 for the tag variants `flv` now produces) with the Node
-//! lines it replaces. The T2 plan call is ported in full;
-//! where a plan has work, M1 behaves as Node does with `transcode.encoder: none` (the placeholder transcoder factory of
-//! `node:src/transcode/index.ts:19-26`: it logs and produces nothing).
-//!
-//! Ownership (design P1): the sink takes `&self` and keeps its state in `Cell` / `RefCell` fields; nothing is borrowed
-//! across a call into the scheduler, a rendition or the control, because those call back into the sink's shared state
-//! (`can_start`, `on_published`, `on_segment_start`). A thrown non-`MediaError` (Node: a plain `Error`) is a
-//! `SinkError::Internal`.
+//! Ownership (design P1): the state of Node's closure lives in `Inner`, shared as `Rc<Inner>`; every callback that Node hands
+//! out (scheduler listeners, the transcoder host's functions, the followers' `onMisaligned`) holds a `Weak<Inner>`. The sink
+//! keeps its state in `Cell` / `RefCell` fields; nothing is borrowed across a call into the scheduler, a rendition, the
+//! transcoder or the control, because those call back into the sink's shared state (`can_start`, `on_published`,
+//! `on_segment_start`, `on_aac_output_*`). A thrown non-`MediaError` (Node: a plain `Error`) is a `SinkError::Internal`; an
+//! error that a callback cannot return (a scheduler listener, `onMisaligned`) is kept and returned by the `handle` of the call
+//! that was running.
 //!
 //! Data path (design §4): NAL units and AAC frames are `Bytes` slices of the received message from `parse_*_message` up to
 //! the cutter; the part is assembled once in `rendition::RenditionInner::on_part` (`build_part`).
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::{Rc, Weak};
 
 use bytes::Bytes;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::aac::AacConfig;
-use super::avc::VideoConfig;
+use super::avc::{VideoCodec, VideoConfig};
 use super::cutter::{CutterConfig, CutterError};
 use super::errors::MediaError;
 use super::flv::{
@@ -34,36 +33,42 @@ use super::fmp4::{AudioSample, VIDEO_TIMESCALE, VideoSample};
 use super::js_round;
 use super::rendition::{
     AudioFormat, AudioMode, PipelineOutput, PipelineSegmentStart, RenditionFactory,
-    RenditionOptions, RenditionOutput, RenditionPipeline, RenditionSpec, SharedAudio,
+    RenditionOptions, RenditionOutput, RenditionPipeline, RenditionRole, RenditionSpec,
+    SharedAudio, as_pipeline_output,
 };
 use super::scheduler::{
-    DiscontinuityKind, SEGMENT_TOO_LONG, Scheduler, SchedulerConfig, SchedulerFrame,
+    DiscontinuityKind, SEGMENT_TOO_LONG, Scheduler, SchedulerCommand, SchedulerConfig,
+    SchedulerFrame,
+};
+use super::srcaudio::{
+    SourceAudioCodec, SourceAudioConfig, same_source_audio, synthesize_opus_head,
 };
 use super::timeline::{Timeline, TimelineConfig, TimelineKind, TimelineResult, Track};
-use crate::config::{HlsConfig, TranscodeConfig};
+use crate::config::{HlsConfig, TranscodeConfig, TranscodeEncoder};
 use crate::log::{Clock, Logger, system_clock};
 use crate::rtmp::sink::{CloseReason, MediaSink, SinkControl, SinkError};
 use crate::transcode::plan::{
-    AudioCodec, PlanOptions, PlanSource, RenditionRole as PlannedRole, plan_has_work,
-    plan_transcode, plan_units,
+    AudioCodec, PlanOptions, PlanSource, Size, plan_has_work, plan_transcode, plan_units,
 };
-use crate::transcode::types::{LadderEntry, TranscodeLease};
+use crate::transcode::types::{
+    AudioFrame, CreateFollowerOpts, CreatedFollower, LadderEntry, TranscodeLease, Transcoder,
+    TranscoderAudioSink, TranscoderFactory, TranscoderHost, TranscoderScheduler, TranscoderSource,
+};
 
 pub use super::rendition::{InitInfo, codec_string, measured_frame_rate};
 
-// M3: pipeline.ts:10,15 import `srcaudio` (`sameSourceAudio`, `synthesizeOpusHead`, `SourceAudioConfig`), `Transcoder` and
-// `TranscoderFactory`; `RenditionFactory` / `RenditionOutput` (pipeline.ts:2) come from `rendition`.
-
-/// P9 D19/D20 T2 (`PipelineDeps.transcode`): at the first primary keyframe with both configurations the plan is made, the
-/// lease is resized to its units (an increase that does not fit closes the connection with `limit_exceeded` /
-/// `transcode_capacity`) and, when the plan has work, the transcoder is created.
+/// P9 D19/D20 T2 (`PipelineDeps.transcode`): absent (bare pipelines in unit tests): no plan, no capacity check, no
+/// transcoder. Present: at the first primary keyframe with both configurations the plan is made, the lease is resized to its
+/// units (an increase that does not fit closes the connection with `limit_exceeded` / `transcode_capacity`) and, when the
+/// plan has work, `factory` is called. With `config.encoder` `none`, non-AAC source audio (Opus, FLAC, AC-3) is a
+/// `protocol_error` (R3.18, D18).
 pub struct PipelineTranscode {
     pub connection_id: String,
     pub stream_id: String,
     pub config: TranscodeConfig,
     pub ladder: Vec<LadderEntry>,
     pub lease: Rc<TranscodeLease>,
-    // M3: pipeline.ts:41 `factory: TranscoderFactory`.
+    pub factory: TranscoderFactory,
 }
 
 pub struct PipelineDeps {
@@ -71,9 +76,10 @@ pub struct PipelineDeps {
     pub logger: Logger,
     pub output: Rc<dyn PipelineOutput>,
     /// P9 D12: creates the output of an extra rendition of this connection (the store's `ConnectionOutput.addRendition`).
-    /// `None` (tests with a bare output): `PipelineSink::add_rendition` fails.
+    /// `None` (tests with a bare output): `PipelineSink::add_rendition` fails and multitrack video tracks other than track 0
+    /// are not output.
     pub add_rendition: Option<RenditionFactory>,
-    /// `None` (bare pipelines in unit tests): no plan, no capacity check, no transcoder.
+    /// See [`PipelineTranscode`].
     pub transcode: Option<PipelineTranscode>,
     /// Wall clock in epoch ms (for EXT-X-PROGRAM-DATE-TIME). Default: the system clock.
     pub now: Option<Clock>,
@@ -142,7 +148,41 @@ impl RenditionOutput for AnnounceWithFirstPart {
     }
 }
 
-// M3: pipeline.ts:101-117 `TrackState` and `MAX_HELD_FRAMES` (extra video tracks, P9 D11: multitrack only).
+/// Largest number of frames a track may hold waiting for the primary track.
+const MAX_HELD_FRAMES: usize = 1000;
+
+/// A frame of an extra track not yet released to its follower (the primary has not reached its DTS yet). `ext` in ms
+/// (unwrapped, without the timeline offset).
+struct HeldFrame {
+    ext: i64,
+    cts: i64,
+    keyframe: bool,
+    data: Bytes,
+}
+
+/// An extra video track (P9 D11): a delayed follower fed from the track's own timeline.
+struct TrackState {
+    id: u8,
+    video: RefCell<Option<VideoConfig>>,
+    /// Created at the first scheduler `start` after the configuration.
+    follower: RefCell<Option<RenditionPipeline>>,
+    unsubscribe: RefCell<Option<Box<dyn Fn()>>>,
+    removed: Cell<bool>,
+    /// R3.14: the track's own 32-bit timestamp unwrapping.
+    last_raw: Cell<Option<u32>>,
+    last_ext: Cell<i64>,
+    held: RefCell<VecDeque<HeldFrame>>,
+}
+
+/// The primary video track's position: its unwrapped timestamp, the timeline offset (out = ext + offset, without the D5
+/// shift) and its output DTS. Secondary tracks use the same clock: same 32-bit timeline, the primary's offset.
+#[derive(Clone, Copy)]
+struct Prim {
+    raw: u32,
+    ext: i64,
+    offset_ms: i64,
+    dts_ms: i64,
+}
 
 /// What `parse_video_message` / the cutter / the scheduler listener can fail with.
 enum PipelineError {
@@ -164,6 +204,12 @@ impl From<CutterError> for PipelineError {
 
 /// The pipeline's sink (`PipelineSink`): the `MediaSink` plus the hook to add renditions.
 pub struct PipelineSink {
+    inner: Rc<Inner>,
+}
+
+/// The state of `createMediaPipeline`'s closure.
+struct Inner {
+    weak: Weak<Inner>,
     logger: Logger,
     ctl: SinkControl,
     add_rendition: Option<RenditionFactory>,
@@ -171,14 +217,27 @@ pub struct PipelineSink {
     scheduler: Rc<Scheduler>,
     shared_audio: Rc<SharedAudio>,
     primary: RenditionPipeline,
+    cutter: CutterConfig,
     timeline: RefCell<Timeline>,
     video: Rc<RefCell<Option<VideoConfig>>>,
-    /// The AAC configuration of the shared audio: the source's.
-    /// M3: pipeline.ts:132 also the one FFmpeg's AAC output reported (transcoded audio, D18).
+    /// The AAC configuration of the shared audio: the source's, or (transcoded audio, D18) the one FFmpeg's AAC output
+    /// reported.
     audio: Rc<RefCell<Option<AacConfig>>>,
+    /// Non-AAC source audio (D18): the configuration the transcoder's input track needs.
+    src_audio: RefCell<Option<SourceAudioConfig>>,
+    /// The channel count of the last MultichannelConfig packet (an empty Opus SequenceStart uses it).
+    mc_channels: Cell<Option<u32>>,
+    /// R3.18: Opus, FLAC and AC-3 are accepted only when they can be transcoded.
+    audio_transcode_enabled: bool,
+    /// The T2 decision: the source audio is transcoded to AAC (`None` before T2).
+    transcode_audio: Cell<Option<bool>>,
+    /// Transcoded audio: the source audio configuration changed and the new session's AAC configuration has not arrived yet.
+    /// No segment starts meanwhile, so the segment that follows the discontinuity builds its init with the new
+    /// configuration (D9).
+    aac_await: Rc<Cell<bool>>,
     /// First segment after a jump: drop stale audio (design §3.2).
     drop_stale: Rc<Cell<bool>>,
-    /// An error of the primary rendition's scheduler listener (it has no way to return one).
+    /// An error of a scheduler listener or a callback (they have no way to return one).
     listener_error: Rc<RefCell<Option<CutterError>>>,
     /// fail() was called: ignore further input.
     dead: Cell<bool>,
@@ -191,8 +250,11 @@ pub struct PipelineSink {
     audio_next_dts: Cell<Option<i64>>,
     /// T2 ran.
     planned: Cell<bool>,
-    /// pipeline.ts:134 `mcChannels`: the channel count of the last MultichannelConfig packet (context of the audio parser).
-    mc_channels: Cell<Option<u32>>,
+    transcoder: RefCell<Option<Rc<dyn Transcoder>>>,
+    multitrack: Cell<bool>,
+    tracks: RefCell<Vec<Rc<TrackState>>>,
+    prim: Cell<Option<Prim>>,
+    max_held_ms: i64,
 }
 
 /// Creates the pipeline of one connection (`createMediaPipeline`).
@@ -214,8 +276,10 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
 
     let video: Rc<RefCell<Option<VideoConfig>>> = Rc::new(RefCell::new(None));
     let audio: Rc<RefCell<Option<AacConfig>>> = Rc::new(RefCell::new(None));
-    // M3: pipeline.ts:134-145 `srcAudio`, `mcChannels`, `audioTranscodeEnabled`, `transcodeAudio`, `aacAwait`: source audio
-    // other than AAC (Opus, FLAC, AC-3) and transcoded audio. `canStart` therefore reads the two configurations only.
+    let audio_transcode_enabled = transcode
+        .as_ref()
+        .is_some_and(|t| t.config.encoder != TranscodeEncoder::None);
+    let aac_await = Rc::new(Cell::new(false));
     let scheduler = Rc::new(Scheduler::new(SchedulerConfig {
         part_target_ticks,
         segment_target_ticks,
@@ -225,18 +289,22 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
             Box::new(move || now())
         },
         can_start: {
-            let (video, audio) = (Rc::clone(&video), Rc::clone(&audio));
-            Box::new(move || video.borrow().is_some() && audio.borrow().is_some())
+            let (video, audio, aac_await) =
+                (Rc::clone(&video), Rc::clone(&audio), Rc::clone(&aac_await));
+            Box::new(move || {
+                video.borrow().is_some() && audio.borrow().is_some() && !aac_await.get()
+            })
         },
     }));
     let shared_audio = Rc::new(SharedAudio::new(AudioMode::Source));
     let drop_stale = Rc::new(Cell::new(false));
+    let cutter = CutterConfig {
+        part_target_ticks,
+        segment_target_ticks,
+        max_segment_ticks,
+    };
     let primary = RenditionPipeline::new(RenditionOptions {
-        cfg: CutterConfig {
-            part_target_ticks,
-            segment_target_ticks,
-            max_segment_ticks,
-        },
+        cfg: cutter,
         logger: logger.clone(),
         output,
         audio: Rc::clone(&shared_audio),
@@ -264,14 +332,7 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
         let primary = primary.clone();
         let listener_error = Rc::clone(&listener_error);
         let _ = scheduler.subscribe(
-            Rc::new(move |c| {
-                if let Err(e) = primary.command(c.clone()) {
-                    let mut slot = listener_error.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                }
-            }),
+            Rc::new(move |c| keep_error(&listener_error, primary.command(c.clone()))),
             false,
         );
     }
@@ -283,11 +344,8 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
         range_gap_ms: hls.part_target_ms as i64,
     });
 
-    // M3: pipeline.ts:261-330 `multitrack`, `tracks`, `prim`, `maxHeldMs`, `removeTrack`, `createFollower`, the track `start`
-    // subscriber, `drainTrack`, `onSecondaryTag` (multitrack video tracks) live here in Node; pipeline.ts:215-216 `planned`
-    // is `planned` below, `transcoder` is M3.
-
-    PipelineSink {
+    let inner = Rc::new_cyclic(|weak| Inner {
+        weak: weak.clone(),
         logger,
         ctl,
         add_rendition,
@@ -295,9 +353,15 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
         scheduler,
         shared_audio,
         primary,
+        cutter,
         timeline: RefCell::new(timeline),
         video,
         audio,
+        src_audio: RefCell::new(None),
+        mc_channels: Cell::new(None),
+        audio_transcode_enabled,
+        transcode_audio: Cell::new(None),
+        aac_await,
         drop_stale,
         listener_error,
         dead: Cell::new(false),
@@ -308,25 +372,88 @@ pub fn create_media_pipeline(deps: PipelineDeps, ctl: SinkControl) -> PipelineSi
         active_frame_samples: Cell::new(1024),
         audio_next_dts: Cell::new(None),
         planned: Cell::new(false),
-        mc_channels: Cell::new(None),
+        transcoder: RefCell::new(None),
+        multitrack: Cell::new(false),
+        tracks: RefCell::new(Vec::new()),
+        prim: Cell::new(None),
+        max_held_ms: hls.max_segment_duration_sec as i64 * 1000,
+    });
+
+    // A track starts at the first `start` after its configuration (the primary's listener is registered first).
+    {
+        let weak = inner.weak.clone();
+        let _ = inner.scheduler.subscribe(
+            Rc::new(move |c| {
+                let SchedulerCommand::Start { .. } = c else {
+                    return;
+                };
+                let Some(this) = weak.upgrade() else { return };
+                if this.add_rendition.is_none() {
+                    return;
+                }
+                for st in this.tracks_snapshot() {
+                    if !st.removed.get()
+                        && st.follower.borrow().is_none()
+                        && st.video.borrow().is_some()
+                    {
+                        let r = this.create_follower(&st, c);
+                        keep_error(&this.listener_error, r);
+                    }
+                }
+            }),
+            false,
+        );
+    }
+
+    PipelineSink { inner }
+}
+
+/// Keeps the first error of a callback that cannot return one.
+fn keep_error(slot: &RefCell<Option<CutterError>>, r: Result<(), CutterError>) {
+    if let Err(e) = r {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(e);
+        }
+    }
+}
+
+/// `e instanceof Error ? e.message : String(e)` for a caught panic payload.
+fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".to_string()
     }
 }
 
 impl PipelineSink {
-    /// True once the input sent a Multitrack video packet (E-RTMP, P9 D11, R3.19).
-    /// M3-T2: pipeline.ts:262,334 `multitrack` is set from `parseVideoMessage`; not set yet (see `on_video_tag`).
+    /// True once the input sent a Multitrack video packet (E-RTMP, P9 D11, R3.19): the encoder sends its own ABR ladder, so
+    /// the hook transcode ladder is not used (R5.9). For the transcoding task to read.
     pub fn is_multitrack(&self) -> bool {
-        false
+        self.inner.multitrack.get()
     }
 
     /// Adds a rendition to the connection's output (`PipelineSink.addRendition`); fails without a factory.
     pub fn add_rendition(&self, spec: RenditionSpec) -> Result<Rc<dyn RenditionOutput>, SinkError> {
-        match &self.add_rendition {
+        match &self.inner.add_rendition {
             Some(f) => Ok(f(spec)),
             None => Err(SinkError::Internal(
                 "this pipeline has no rendition factory".to_string(),
             )),
         }
+    }
+}
+
+impl Inner {
+    fn tracks_snapshot(&self) -> Vec<Rc<TrackState>> {
+        self.tracks.borrow().clone()
+    }
+
+    fn transcoder(&self) -> Option<Rc<dyn Transcoder>> {
+        self.transcoder.borrow().clone()
     }
 
     fn fail(&self, detail: &str) {
@@ -343,9 +470,27 @@ impl PipelineSink {
     /// next keyframe starts a new one.
     fn on_config_changed(&self) {
         let (video, audio) = (self.video.borrow().clone(), self.audio.borrow().clone());
-        self.primary.set_configs(video, audio);
-        // M3: pipeline.ts:192-193 the tracks' followers `setConfigs`, and `transcoder.sourceConfig` before the
-        // discontinuity's `end`.
+        self.primary.set_configs(video.clone(), audio.clone());
+        for st in self.tracks_snapshot() {
+            let follower = st.follower.borrow().clone();
+            if let Some(f) = follower {
+                f.set_configs(st.video.borrow().clone(), audio.clone());
+            }
+        }
+        let transcode_audio = self.transcode_audio.get() == Some(true);
+        if let (Some(tr), Some(v)) = (self.transcoder(), &video) {
+            if audio.is_some() || transcode_audio {
+                // before the discontinuity's `end`
+                tr.source_config(
+                    v,
+                    if transcode_audio {
+                        None
+                    } else {
+                        audio.as_ref()
+                    },
+                );
+            }
+        }
         self.scheduler
             .source_discontinuity(DiscontinuityKind::Config);
     }
@@ -376,17 +521,36 @@ impl PipelineSink {
 
     /// Runs once at the first primary keyframe (the point where the first segment would start). False: the connection is being
     /// closed.
-    fn run_t2(&self, t: &PipelineTranscode, v: &VideoConfig) -> bool {
+    fn run_t2(&self, t: &PipelineTranscode, v: &VideoConfig, a: Option<&AacConfig>) -> bool {
         self.planned.set(true);
+        let src_audio = self.src_audio.borrow().clone();
         let source = PlanSource {
             width: v.width,
             height: v.height,
             video_codec: v.codec,
-            // M3: pipeline.ts:224 `srcAudio?.codec ?? "aac"`: the source audio is always AAC in M1.
-            audio_codec: AudioCodec::Aac,
-            // M3: pipeline.ts:225-226 `multitrack` and the H.264 sizes of the extra tracks.
-            multitrack: false,
-            h264_tracks: Vec::new(),
+            audio_codec: match src_audio.as_ref().map(|s| s.codec) {
+                None => AudioCodec::Aac,
+                Some(SourceAudioCodec::Opus) => AudioCodec::Opus,
+                Some(SourceAudioCodec::Flac) => AudioCodec::Flac,
+                Some(SourceAudioCodec::Ac3) => AudioCodec::Ac3,
+            },
+            multitrack: self.multitrack.get(),
+            h264_tracks: self
+                .tracks_snapshot()
+                .iter()
+                .filter_map(|st| {
+                    let video = st.video.borrow();
+                    match &*video {
+                        Some(sv) if !st.removed.get() && sv.codec == VideoCodec::Avc1 => {
+                            Some(Size {
+                                width: sv.width,
+                                height: sv.height,
+                            })
+                        }
+                        _ => None,
+                    }
+                })
+                .collect(),
         };
         let plan = plan_transcode(
             &t.ladder,
@@ -406,56 +570,319 @@ impl PipelineSink {
             self.ctl.limit_exceeded("transcode_capacity");
             return false;
         }
-        // M3: pipeline.ts:236-237 `transcodeAudio = plan.audio.transcode; if (transcodeAudio) sharedAudio.mode =
-        // "transcoded"`: with an AAC source the plan never transcodes the audio.
+        let transcode_audio = plan.audio.transcode;
+        self.transcode_audio.set(Some(transcode_audio));
+        if transcode_audio {
+            self.shared_audio.mode.set(AudioMode::Transcoded); // before the first segment: the AAC configuration comes from FFmpeg
+        }
         if !plan_has_work(&plan) {
             return true;
         }
-        // M3: pipeline.ts:239-259 `transcoder = t.factory({...})`. M1 has the behaviour of `transcode.encoder: none`, whose
-        // factory is the placeholder of `node:src/transcode/index.ts:19-26` (capacity 0 never lets a plan with work get here).
-        let renditions: Vec<serde_json::Value> = plan
-            .renditions
-            .iter()
-            .map(|r| {
-                json!({
-                    "role": match r.role {
-                        PlannedRole::Transcode => "transcode",
-                        PlannedRole::Compat => "compat",
-                    },
-                    "height": r.height,
-                    "bitrate": r.bitrate,
+        let audio_source = if src_audio.is_none() || !transcode_audio {
+            None
+        } else {
+            src_audio
+        };
+        let host = TranscoderHost {
+            connection_id: t.connection_id.clone(),
+            stream_id: t.stream_id.clone(),
+            logger: self.logger.clone(),
+            config: t.config.clone(),
+            plan,
+            source: TranscoderSource {
+                video: v.clone(),
+                audio: a.cloned(),
+                audio_source,
+            },
+            audio: Some(TranscoderAudioSink {
+                config: {
+                    let weak = self.weak.clone();
+                    Rc::new(move |cfg| {
+                        if let Some(this) = weak.upgrade() {
+                            this.on_aac_output_config(cfg);
+                        }
+                    })
+                },
+                frame: {
+                    let weak = self.weak.clone();
+                    Rc::new(move |f| match weak.upgrade() {
+                        Some(this) => this.on_aac_output_frame(f),
+                        None => Ok(()),
+                    })
+                },
+            }),
+            lease: Rc::clone(&t.lease),
+            add_rendition: self.add_rendition.clone(),
+            scheduler: TranscoderScheduler::new(Rc::downgrade(&self.scheduler)),
+            shared_audio: Rc::clone(&self.shared_audio),
+            create_follower: {
+                let weak = self.weak.clone();
+                Rc::new(move |o: CreateFollowerOpts| {
+                    let this = weak
+                        .upgrade()
+                        .expect("createFollower is called while the pipeline lives");
+                    this.create_host_follower(o)
                 })
-            })
-            .collect();
-        self.logger.info(
-            "transcoder placeholder: plan accepted, no output",
-            &[
-                ("renditions", serde_json::Value::Array(renditions)),
-                ("audioTranscode", json!(plan.audio.transcode)),
-            ],
-        );
+            },
+            cutter: self.cutter,
+        };
+        let tr = (t.factory)(host);
+        *self.transcoder.borrow_mut() = Some(tr);
         true
+    }
+
+    /// `host.createFollower`: a delayed follower with the connection's cutter configuration and shared audio, subscribed to
+    /// the scheduler.
+    fn create_host_follower(&self, o: CreateFollowerOpts) -> CreatedFollower {
+        let follower = RenditionPipeline::new(RenditionOptions {
+            cfg: self.cutter,
+            logger: self.logger.clone(),
+            output: o.output,
+            audio: Rc::clone(&self.shared_audio),
+            delayed: true,
+            report_disc_before: true,
+            on_misaligned: o.on_misaligned,
+            on_published: None,
+            on_segment_start: None,
+        });
+        let listener_error = Rc::clone(&self.listener_error);
+        let f = follower.clone();
+        let unsubscribe = self.scheduler.subscribe(
+            Rc::new(move |c| keep_error(&listener_error, f.command(c.clone()))),
+            false,
+        );
+        CreatedFollower {
+            follower,
+            unsubscribe,
+        }
+    }
+
+    // ---- extra video tracks (P9 D11) ----
+
+    fn remove_track(
+        &self,
+        st: &TrackState,
+        reason: &str,
+        extra: Vec<(&str, Value)>,
+    ) -> Result<(), CutterError> {
+        if st.removed.get() {
+            return Ok(());
+        }
+        st.removed.set(true);
+        st.held.borrow_mut().clear();
+        let unsubscribe = st.unsubscribe.borrow_mut().take();
+        if let Some(u) = unsubscribe {
+            u();
+        }
+        let mut fields: Vec<(&str, Value)> =
+            vec![("track", json!(st.id)), ("reason", json!(reason))];
+        fields.extend(extra);
+        self.logger.warn("track_removed", &fields);
+        let follower = st.follower.borrow().clone();
+        match follower {
+            Some(f) => f.close(), // the rendition ends: the store removes it
+            None => Ok(()),
+        }
+    }
+
+    fn create_follower(
+        &self,
+        st: &Rc<TrackState>,
+        start: &SchedulerCommand,
+    ) -> Result<(), CutterError> {
+        let factory = self
+            .add_rendition
+            .as_ref()
+            .expect("tracks start only with a rendition factory");
+        let output = announce_with_first_part(factory(RenditionSpec {
+            role: RenditionRole::Track,
+            track: Some(u32::from(st.id)),
+            target_bitrate: None,
+        }));
+        let follower = RenditionPipeline::new(RenditionOptions {
+            cfg: self.cutter,
+            logger: self.logger.clone(),
+            output: as_pipeline_output(output),
+            audio: Rc::clone(&self.shared_audio),
+            delayed: true,
+            report_disc_before: true,
+            on_misaligned: {
+                let weak = self.weak.clone();
+                let st = Rc::downgrade(st);
+                Some(Box::new(move |m| {
+                    let (Some(this), Some(st)) = (weak.upgrade(), st.upgrade()) else {
+                        return;
+                    };
+                    let mut extra: Vec<(&str, Value)> = Vec::new();
+                    if let Some(msn) = m.msn {
+                        extra.push(("msn", json!(msn)));
+                    }
+                    extra.push(("dts", json!(m.dts)));
+                    extra.push(("pts", json!(m.pts)));
+                    let r = this.remove_track(&st, m.kind.as_str(), extra);
+                    keep_error(&this.listener_error, r);
+                }))
+            },
+            on_published: None,
+            on_segment_start: None,
+        });
+        follower.set_configs(st.video.borrow().clone(), self.audio.borrow().clone());
+        *st.follower.borrow_mut() = Some(follower.clone());
+        let listener_error = Rc::clone(&self.listener_error);
+        let f = follower.clone();
+        *st.unsubscribe.borrow_mut() = Some(self.scheduler.subscribe(
+            Rc::new(move |c| keep_error(&listener_error, f.command(c.clone()))),
+            false,
+        ));
+        follower.command(start.clone()) // the listener list was copied before this command went out
+    }
+
+    /// Releases the track's frames the primary has reached (DTS <= the primary's); without a follower they are dropped (the
+    /// next `start` is awaited).
+    fn drain_track(&self, st: &TrackState) -> Result<(), CutterError> {
+        let Some(prim) = self.prim.get() else {
+            return Ok(());
+        };
+        while !st.removed.get() {
+            let f = {
+                let mut held = st.held.borrow_mut();
+                match held.front() {
+                    Some(f) if f.ext + prim.offset_ms <= prim.dts_ms => held.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some(f) = f else { break };
+            let follower = st.follower.borrow().clone();
+            if let Some(follower) = follower {
+                follower.push_video(VideoSample {
+                    dts: (f.ext + prim.offset_ms) * 90,
+                    cts: f.cts * 90,
+                    duration: 0,
+                    data: f.data,
+                    keyframe: f.keyframe,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_secondary_tag(&self, st: &TrackState, ts: u32, tag: VideoTag) -> Result<(), CutterError> {
+        if st.removed.get() {
+            return Ok(());
+        }
+        match tag {
+            VideoTag::Ignore => Ok(()),
+            VideoTag::Config { config } => {
+                {
+                    let video = st.video.borrow();
+                    if let Some(v) = &*video {
+                        if v.codec == config.codec && v.raw == config.raw {
+                            return Ok(());
+                        }
+                    }
+                }
+                *st.video.borrow_mut() = Some(config);
+                let follower = st.follower.borrow().clone();
+                if let Some(f) = follower {
+                    f.set_configs(st.video.borrow().clone(), self.audio.borrow().clone());
+                }
+                Ok(())
+            }
+            VideoTag::Frame {
+                keyframe,
+                cts,
+                data,
+            } => {
+                if st.video.borrow().is_none() {
+                    return Ok(()); // before the first configuration
+                }
+                // R3.14: own unwrapping; a track's first timestamp is placed next to the primary's
+                let step = |from: u32| i64::from(ts.wrapping_sub(from) as i32);
+                let ext = match st.last_raw.get() {
+                    None => match self.prim.get() {
+                        None => i64::from(ts),
+                        Some(p) => p.ext + step(p.raw),
+                    },
+                    Some(last) => st.last_ext.get() + step(last),
+                };
+                st.last_raw.set(Some(ts));
+                st.last_ext.set(ext);
+                let backlog = {
+                    let mut held = st.held.borrow_mut();
+                    held.push_back(HeldFrame {
+                        ext,
+                        cts: i64::from(cts),
+                        keyframe,
+                        data,
+                    });
+                    held.len() > MAX_HELD_FRAMES
+                        || ext - held.front().expect("just pushed").ext > self.max_held_ms
+                };
+                if backlog {
+                    return self.remove_track(st, "backlog", Vec::new());
+                }
+                self.drain_track(st)
+            }
+        }
     }
 
     // ---- video ----
 
     fn on_video_tag(&self, ts: u32, payload: &Bytes) -> Result<(), PipelineError> {
         let ctx = self.video.borrow().as_ref().map(VideoContext::from);
-        let msg = parse_video_message(payload, Some(&|id| if id == 0 { ctx } else { None }))?;
-        // M3-T2: pipeline.ts:334-345 `if (msg.multitrack) multitrack = true` and, for every track other than 0, its
-        // `TrackState`, `removeTrack(st, r.error.detail)` on a track error and `onSecondaryTag(st, ts, r.tag)` (follower,
-        // held frames, backlog removal). Until then the tracks other than 0 of a Multitrack packet are skipped, errors in
-        // their packets included, and `multitrack` stays false (the plan sees a single-track stream).
+        let msg = parse_video_message(
+            payload,
+            Some(&|id| {
+                if id == 0 {
+                    ctx
+                } else {
+                    self.tracks
+                        .borrow()
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.video.borrow().as_ref().map(VideoContext::from))
+                }
+            }),
+        )?;
+        if msg.multitrack {
+            self.multitrack.set(true);
+        }
         for r in msg.tracks {
-            if r.track_id != 0 {
+            if r.track_id == 0 {
+                self.on_primary_tag(ts, r.result?)?;
                 continue;
             }
-            self.on_primary_tag(ts, r.result?)?;
+            let existing = self
+                .tracks
+                .borrow()
+                .iter()
+                .find(|t| t.id == r.track_id)
+                .cloned();
+            let st = match existing {
+                Some(st) => st,
+                None => {
+                    let st = Rc::new(TrackState {
+                        id: r.track_id,
+                        video: RefCell::new(None),
+                        follower: RefCell::new(None),
+                        unsubscribe: RefCell::new(None),
+                        removed: Cell::new(false),
+                        last_raw: Cell::new(None),
+                        last_ext: Cell::new(0),
+                        held: RefCell::new(VecDeque::new()),
+                    });
+                    self.tracks.borrow_mut().push(Rc::clone(&st));
+                    st
+                }
+            };
+            match r.result {
+                // one bad track must not end the stream (D11)
+                Err(e) => self.remove_track(&st, &e.detail, Vec::new())?,
+                Ok(tag) => self.on_secondary_tag(&st, ts, tag)?,
+            }
         }
         Ok(())
     }
-
-    // M3-T2: pipeline.ts:311-330 `onSecondaryTag` (track frames and configurations).
 
     fn on_primary_tag(&self, ts: u32, tag: VideoTag) -> Result<(), PipelineError> {
         match tag {
@@ -481,9 +908,21 @@ impl PipelineSink {
                 data,
             } => {
                 let t = self.timeline.borrow_mut().map(Track::Video, ts);
-                // M3: pipeline.ts:359-361 `prim` (the primary's position, for the extra tracks) and the final `drainTrack`
-                // loop over the tracks (pipeline.ts:362).
-                self.on_primary_frame(t, keyframe, i64::from(cts), data)
+                let ext = match self.prim.get() {
+                    None => i64::from(ts),
+                    Some(p) => p.ext + i64::from(ts.wrapping_sub(p.raw) as i32), // the timeline's own unwrapping, repeated
+                };
+                self.prim.set(Some(Prim {
+                    raw: ts,
+                    ext,
+                    offset_ms: t.out_ms - t.shift_ms - ext,
+                    dts_ms: t.out_ms,
+                }));
+                self.on_primary_frame(t, keyframe, i64::from(cts), data)?;
+                for st in self.tracks_snapshot() {
+                    self.drain_track(&st)?;
+                }
+                Ok(())
             }
         }
     }
@@ -501,10 +940,10 @@ impl PipelineSink {
         if let Some(tr) = &self.transcode {
             if !self.planned.get() && keyframe && !self.scheduler.open() {
                 let video = self.video.borrow().clone();
-                let has_audio = self.audio.borrow().is_some();
+                let audio = self.audio.borrow().clone();
+                let has_src_audio = self.src_audio.borrow().is_some();
                 if let Some(v) = video {
-                    // M3: pipeline.ts:367 `(audio !== null || srcAudio !== null)`
-                    if has_audio && !self.run_t2(tr, &v) {
+                    if (audio.is_some() || has_src_audio) && !self.run_t2(tr, &v, audio.as_ref()) {
                         return Ok(());
                     }
                 }
@@ -528,11 +967,27 @@ impl PipelineSink {
             return Ok(());
         }
         if !self.scheduler.open() {
-            // No segment: before the first keyframe with both configs, or pending a discontinuity.
-            // M3: pipeline.ts:376-381 transcoded audio: `prestart` / `pushVideo` of the session without a `start`.
+            // No segment: before the first keyframe with both configs, or pending a discontinuity. Transcoded audio: the AAC
+            // configuration does not exist yet and no segment can start (D9), so the session starts at a keyframe without a
+            // `start`.
+            if self.transcode_audio.get() == Some(true)
+                && (self.audio.borrow().is_none() || self.aac_await.get())
+                && self.video.borrow().is_some()
+                && self.src_audio.borrow().is_some()
+            {
+                if let Some(tr) = self.transcoder() {
+                    if keyframe {
+                        tr.prestart(&sample);
+                    } else {
+                        tr.push_video(&sample);
+                    }
+                }
+            }
             return Ok(());
         }
-        // M3: pipeline.ts:383 `transcoder?.pushVideo?.(sample)`.
+        if let Some(tr) = self.transcoder() {
+            tr.push_video(&sample); // after the segment's `start` command, which the scheduler emitted above
+        }
         if !was_open {
             // The scheduler started a segment (stream start §5.5, or after a discontinuity §5.4, R3.13).
             // The audio clock only restarts when its tick unit changed; otherwise it continues from the last flushed frame.
@@ -581,19 +1036,40 @@ impl PipelineSink {
         Ok(())
     }
 
-    // M3-T2: pipeline.ts:411-426 `onSourceAudio` (a source audio configuration: Opus / FLAC SequenceStart, AC-3 first frame):
-    // `sameSourceAudio`, `srcAudio`, `audio = null` / `primary.setConfigs(video, null)` when AAC was seen before,
-    // `transcoder.sourceAudio`, `aacAwait`, `scheduler.sourceDiscontinuity("config")`. Until then every source audio
-    // configuration and frame is `unsupported_audio_codec`, as Node gives with `audioTranscodeEnabled === false`
-    // (pipeline.ts:412, `transcode.encoder: none`).
-    fn unsupported_source_audio() -> PipelineError {
-        PipelineError::Media(MediaError::new("unsupported_audio_codec"))
+    /// A source audio configuration (Opus / FLAC SequenceStart, AC-3 first frame): transcoded to AAC (D18).
+    fn on_source_audio(&self, cfg: SourceAudioConfig) -> Result<(), PipelineError> {
+        if !self.audio_transcode_enabled {
+            return Err(MediaError::new("unsupported_audio_codec").into()); // transcode.encoder none (R3.18)
+        }
+        if self.transcode_audio.get() == Some(false) {
+            return Err(MediaError::new("audio_codec_change").into()); // the plan (T2) kept the AAC source audio
+        }
+        if same_source_audio(self.src_audio.borrow().as_ref(), &cfg) {
+            return Ok(());
+        }
+        *self.src_audio.borrow_mut() = Some(cfg.clone());
+        if self.transcode_audio.get().is_none() {
+            *self.audio.borrow_mut() = None; // an AAC configuration seen before: the source audio is not AAC after all
+            self.primary.set_configs(self.video.borrow().clone(), None);
+            return Ok(());
+        }
+        let transcoder = self.transcoder();
+        if let Some(tr) = &transcoder {
+            tr.source_audio(&cfg);
+            self.aac_await.set(true); // the session that follows starts at the next keyframe (prestart) and reports its AAC configuration
+        }
+        self.scheduler
+            .source_discontinuity(DiscontinuityKind::Config);
+        Ok(())
     }
 
     fn on_primary_audio(&self, ts: u32, tag: AudioTag) -> Result<(), PipelineError> {
         match tag {
             AudioTag::Config { config } => {
-                // M3-T2: pipeline.ts:429-430 `if (transcodeAudio === true) throw audio_codec_change`; `srcAudio = null`.
+                if self.transcode_audio.get() == Some(true) {
+                    return Err(MediaError::new("audio_codec_change").into()); // AAC after the plan transcodes the audio
+                }
+                *self.src_audio.borrow_mut() = None;
                 let same = self
                     .audio
                     .borrow()
@@ -605,29 +1081,58 @@ impl PipelineSink {
                 }
                 Ok(())
             }
-            // M3-T2: pipeline.ts:436-439 `source_config` -> `onSourceAudio(tag.config)`.
-            AudioTag::SourceConfig { .. } => Err(Self::unsupported_source_audio()),
+            AudioTag::SourceConfig { config } => self.on_source_audio(config),
             AudioTag::Ignore {
                 channel_count,
                 source,
             } => {
                 // enhanced SequenceEnd / MultichannelConfig: never reaches the timeline
-                if source.is_some() {
-                    return Err(Self::unsupported_source_audio()); // transcode.encoder none
+                if source.is_some() && !self.audio_transcode_enabled {
+                    return Err(MediaError::new("unsupported_audio_codec").into()); // transcode.encoder none
                 }
                 if let Some(n) = channel_count {
-                    self.mc_channels.set(Some(n)); // pipeline.ts:446 `mcChannels = n`
+                    self.mc_channels.set(Some(n));
+                    let resynthesize = self
+                        .src_audio
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|s| s.synthesized && s.channels != n);
+                    if resynthesize {
+                        self.on_source_audio(synthesize_opus_head(n)?)?; // n > 2: protocol_error
+                    }
                 }
-                // M3-T2: pipeline.ts:447 `if (srcAudio?.synthesized === true && srcAudio.channels !== n)
-                // onSourceAudio(synthesizeOpusHead(n))`. `srcAudio` is never set before M3-T2 (source audio is rejected).
                 Ok(())
             }
             AudioTag::Frame { data, source } => {
-                // M3-T2: pipeline.ts:451-460 a frame of source audio: `onSourceAudio(config)` / codec switch check /
-                // `timeline.map("audio")` / `transcoder.pushAudio`; and :461 `transcodeAudio === true` ->
-                // `audio_codec_change`.
-                if source.is_some() {
-                    return Err(Self::unsupported_source_audio()); // transcode.encoder none (R3.18)
+                if let Some(source) = source {
+                    if !self.audio_transcode_enabled {
+                        return Err(MediaError::new("unsupported_audio_codec").into()); // transcode.encoder none (R3.18)
+                    }
+                    if let Some(cfg) = source.config {
+                        self.on_source_audio(cfg)?;
+                    } else {
+                        match self.src_audio.borrow().as_ref() {
+                            None => return Ok(()), // before the SequenceStart
+                            Some(s) if s.codec != source.codec => {
+                                return Err(MediaError::new("malformed_tag").into()); // codec switch without a SequenceStart
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let t = self.timeline.borrow_mut().map(Track::Audio, ts);
+                    if t.kind == TimelineKind::Jump {
+                        self.on_jump();
+                    }
+                    if let Some(tr) = self.transcoder() {
+                        tr.push_audio(&AudioFrame {
+                            pts_ms: t.out_ms,
+                            data,
+                        }); // the transcoder drops it while no session can take it
+                    }
+                    return Ok(());
+                }
+                if self.transcode_audio.get() == Some(true) {
+                    return Err(MediaError::new("audio_codec_change").into());
                 }
                 let t = self.timeline.borrow_mut().map(Track::Audio, ts);
                 if t.kind == TimelineKind::Jump {
@@ -677,10 +1182,48 @@ impl PipelineSink {
         })
     }
 
-    // M3: pipeline.ts:485-504 `onAacOutputConfig` / `onAacOutputFrame` (what the transcoder's AAC output delivers).
-}
+    // ---- transcoded audio (D18): what the transcoder's AAC output delivers ----
 
-impl MediaSink for PipelineSink {
+    /// FFmpeg's AAC configuration: segments may start from now on (the scheduler's `canStart`).
+    fn on_aac_output_config(&self, cfg: AacConfig) {
+        self.aac_await.set(false);
+        if self.dead.get()
+            || self.ended.get()
+            || self
+                .audio
+                .borrow()
+                .as_ref()
+                .is_some_and(|a| a.raw == cfg.raw)
+        {
+            return;
+        }
+        self.active_rate.set(cfg.sample_rate);
+        self.active_frame_samples.set(cfg.samples_per_frame);
+        self.audio_next_dts.set(None);
+        self.shared_audio.format.set(AudioFormat {
+            rate: cfg.sample_rate,
+            frame_samples: cfg.samples_per_frame,
+        });
+        self.shared_audio.configured.set(true);
+        *self.audio.borrow_mut() = Some(cfg);
+        let (video, audio) = (self.video.borrow().clone(), self.audio.borrow().clone());
+        self.primary.set_configs(video, audio.clone());
+        for st in self.tracks_snapshot() {
+            let follower = st.follower.borrow().clone();
+            if let Some(f) = follower {
+                f.set_configs(st.video.borrow().clone(), audio.clone());
+            }
+        }
+    }
+
+    /// An AAC access unit of the transcoder's output; `pts_ms` is on the output timeline (the session base added back).
+    fn on_aac_output_frame(&self, f: AudioFrame) -> Result<(), CutterError> {
+        if self.dead.get() || self.ended.get() || self.audio.borrow().is_none() {
+            return Ok(());
+        }
+        self.push_audio_frame(f.pts_ms, f.data)
+    }
+
     fn on_video(&self, ts: u32, payload: Bytes) -> Result<(), SinkError> {
         if self.dead.get() || self.ended.get() {
             return Ok(());
@@ -695,26 +1238,65 @@ impl MediaSink for PipelineSink {
         self.handle(|| self.on_audio_tag(ts, &payload))
     }
 
-    fn close(&self, _reason: CloseReason) {
+    fn close(&self) {
         if self.ended.get() {
             return;
         }
         self.ended.set(true);
-        self.scheduler.close(); // the primary completes (ready) or discards (not ready) the open segment
-        // M3: pipeline.ts:527-531 the tracks complete their segments while the connection's output is live (`endInput`).
-        if let Err(e) = self.primary.close() {
+        let log_close_error = |e: CutterError| {
             self.logger.error(
                 "media pipeline close failed",
                 &[("error", json!(e.message))],
             );
+        };
+        self.scheduler.close(); // the primary completes (ready) or discards (not ready) the open segment
+        // The tracks complete their segments while the connection's output is live, then the primary's end() ends it all.
+        let tracks = self.tracks_snapshot();
+        for st in &tracks {
+            st.held.borrow_mut().clear();
+            let follower = st.follower.borrow().clone();
+            if let Some(f) = follower {
+                if let Err(e) = f.end_input() {
+                    log_close_error(e);
+                }
+            }
         }
-        // M3: pipeline.ts:532-538 `follower.close()` of the tracks and `transcoder?.close()` (with its catch).
+        if let Err(e) = self.primary.close() {
+            log_close_error(e);
+        }
+        for st in &tracks {
+            let follower = st.follower.borrow().clone();
+            if let Some(f) = follower {
+                if let Err(e) = f.close() {
+                    log_close_error(e);
+                }
+            }
+        }
+        if let Some(tr) = self.transcoder() {
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| tr.close())) {
+                self.logger.error(
+                    "transcoder close failed",
+                    &[("error", json!(panic_message(&*p)))],
+                );
+            }
+        }
         let pending = self.listener_error.borrow_mut().take();
         if let Some(e) = pending {
-            self.logger.error(
-                "media pipeline close failed",
-                &[("error", json!(e.message))],
-            );
+            log_close_error(e);
         }
+    }
+}
+
+impl MediaSink for PipelineSink {
+    fn on_video(&self, ts: u32, payload: Bytes) -> Result<(), SinkError> {
+        self.inner.on_video(ts, payload)
+    }
+
+    fn on_audio(&self, ts: u32, payload: Bytes) -> Result<(), SinkError> {
+        self.inner.on_audio(ts, payload)
+    }
+
+    fn close(&self, _reason: CloseReason) {
+        self.inner.close();
     }
 }

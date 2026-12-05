@@ -27,3 +27,6 @@ Standing acceptance for every Rust task: `cargo fmt --check`, `cargo clippy --al
 
 | Task | Result | Commit |
 |---|---|---|
+| M3-T0a | Accepted: S11 E-RTMP avc1 + mp4a (CodedFramesX, ModEx, Metadata), S12 aligned multitrack (OneTrack, ManyTracks), S13 misaligned track removed, S14 closes (HEVC id 12 / hvc1 / av01 `limit_exceeded`, HDR HEVC / AV1 / `colorInfo` `protocol_error`); Node vs Node IDENTICAL at 1×, max, 1× vs max (+3 max repeats); S1–S10 unchanged; negative control detected | Node repo `a7f50d6` |
+| M3-T1 | Accepted: C2 held (fmt, clippy, tests); RT ertmp-parse 34 (40 fns), codec-config 54 fns (all rows), rendition 16; parser parity 173,399 comparisons, 0 mismatches (seed `0x5eed0003`), a planted srcaudio change gives 115 mismatches; `cargo test` 763 pass. Pipeline multitrack / source audio keep the M1 behaviour behind `// M3-T2:` markers. Interrupted once by a rate limit; continued after an audit against the Node sources | `094a898` |
+| M3-T2 | Accepted: `pipeline` in full, `types` rest, placeholder factory; RT multitrack 12 (15 fns), audio-source 18; bare-pipeline parity 284 runs / 8,446 events, 0 mismatches (seed `0x4d335432`, 3 more seeds), a planted `MAX_HELD_FRAMES` change gives 4 mismatches; `cargo test` 797 pass. **Checkpoint A**: DF Node vs Rust release binary IDENTICAL S1–S9, S11–S14 at max and S10–S14 at 1× | (next commit) |
