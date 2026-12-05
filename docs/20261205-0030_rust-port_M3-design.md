@@ -1,7 +1,7 @@
 # rust-port — M3 design addendum (E-RTMP, HEVC/AV1, non-AAC audio, multitrack, ABR, FFmpeg transcoding)
 
 Status: CONFIRMED (user go, 2026-12-05; round 4: the user delegated every choice except requirement conflicts and cost, none remains; M3-C1 accepted by the user, M3-C2 decided, §0.2).
-History: round 1 asked Q1–Q3. Round 2: the user delegated every choice except requirement conflicts and cost; Q1–Q2 decided, M3-C1 accepted by the user. Round 3 applies the read-only review by review-agent-fable (findings F-01–F-21, all accepted after checking, §7). Round 4: M3-C2 re-checked against S4 and decided (not a deviation).
+History: round 1 asked Q1–Q3. Round 2: the user delegated every choice except requirement conflicts and cost; Q1–Q2 decided, M3-C1 accepted by the user. Round 3 applies the read-only review by review-agent-fable (findings F-01–F-21, all accepted after checking, §7). Round 4: M3-C2 re-checked against S4 and decided (not a deviation). Round 5 (M3-T6): rule T2a added after S17 differed Node vs Rust in 3 of 7 runs and Node's own placement of one AAC frame varied between runs; the user delegated the decision, decided on the reasons of M3-C2 (S4 cannot require what Node does not repeat).
 Base: requirements `docs/20261204-1158_rust-port_requirements.md` §6 M3 (CONFIRMED; M3 adds no requirement); design `docs/20261204-1255_rust-port_design.md` (P1–P7, N1–N6, R4 apply unchanged); traceability `docs/20261204-1255_rust-port_traceability.md`; M2 addendum `docs/20261204-2135_rust-port_M2-design.md`.
 `node:` paths are relative to the Node engine repository at tag `v0.1.0`. The Node behavior is Node phase P9 (`node:docs/media-engine-core_P9-abr-ertmp_design.md`, cited as "P9 Dn") plus the P11 start check (`node:src/transcode/probe.ts:9-13`).
 
@@ -99,6 +99,7 @@ Not done: no Node-vs-Rust capacity comparison (Q2); no DF for FFmpeg failures (t
 - S4 rules for transcoded scenarios (M3-C2, decided):
   - T1 Source rendition with source AAC: byte-identical as passthrough.
   - T2 Transcoded renditions: equal moof structure (sample count, DTS, durations, key flags) and equal segment / part boundaries; init boxes equal except the codec configuration record.
+    - T2a (round 5) Audio in a structure-compared rendition is compared as one sequence over the rendition (sample count, DTS, durations, flags), not per part or segment: which object gets an audio frame next to a cut follows the arrival order of source audio and FFmpeg output (about 1 ms apart in S17), and Node itself places it differently between runs. Video samples stay compared per object.
   - T3 Values derived from transcoded bytes (`bytes`, `bitrate`, `BANDWIDTH`, byte ranges) are compared only where the bytes are equal, otherwise normalized.
   - T4 Metadata is compared per rendition (message sequence per rendition); `ver` is dropped (its order across renditions follows FFmpeg output timing).
   - T5 With transcoded audio (Opus) every rendition, including the source, is compared by T2–T4 (the source carries FFmpeg's AAC; its first segment waits for the AAC configuration).
