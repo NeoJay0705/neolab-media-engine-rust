@@ -266,7 +266,7 @@ pub fn change_message(connection_id: &str, ver: u64, c: &StoreChange) -> Message
 }
 
 /// `RecordingMessage` of `node:src/recording/recorder.ts:8-23`: the messages the recorder produces (`key` is the full
-/// object key, prefix included). M4: the recorder (the producer) is not ported yet; the hub forwards these as Node does.
+/// object key, prefix included). The recorder (`recording::recorder`) produces them; the hub forwards them as Node does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordingMessage {
     Init {
