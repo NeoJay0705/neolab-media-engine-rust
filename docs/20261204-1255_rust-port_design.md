@@ -11,7 +11,7 @@ This document fixes the design shared by all milestones and the M1 detail. M2–
 |---|---|---|---|---|
 | N1 | Process model | **One engine thread per process** (tokio `current_thread` runtime with `LocalSet`), the same model as the Node engine. Multi-core = several processes behind the L4 load balancer, as today (Node R10.3) | The Node code relies on single-thread ordering everywhere (store observer → metadata hub → recorder called synchronously, microtask flushes, drain checks, waiter release order). Keeping it makes a 1:1 port possible, which keeps behavior identical and the port cheap (C1). The M1 comparison is per core anyway (requirements §7) | Multi-thread runtime: one process uses all cores, but every shared structure (HLS store, metadata hub, connection registry, drain) must be redesigned with locks or actors; ordering may differ from Node; more effort and risk. Can be a later, separate requirement |
 | N2 | Performance work | Only the data-path choice in §4 (no copy of media bytes after the part is assembled, no garbage collector). No allocator change, no playlist cache, no other tuning before the M1 measurement | C1: measure first, optimize only if the comparison asks for it | — |
-| N3 | Threads | All engine state, logging (synchronous stdout writes) and file reads (config, TLS files; synchronous std I/O) run on the engine thread, as in Node. The only helper threads are tokio's blocking pool used by DNS resolution of the outbound HTTP client | Follows from N1; synchronous logs cannot lose lines at exit | — |
+| N3 | Threads | All engine state, logging (synchronous stdout writes) and file reads (config, TLS files; synchronous std I/O) run on the engine thread, as in Node. The only helper threads are tokio's blocking pool used by DNS resolution of the outbound HTTP client and, from M4, by the recording `dir` store writes (M4 addendum M4-D1) | Follows from N1; synchronous logs cannot lose lines at exit | — |
 | N4 | External services | Hook, event receiver (and in M4 object storage): same timeouts, retries, fail-closed rules as Node, ported from the Node code | C3 | — |
 | N5 | Scale assumptions | Same as Node: about 100 streams per core at 6 Mbps; no new scale target (C2) | — | — |
 | N6 | Meaning of "a config that uses an unimplemented section or key fails at start" (requirements §6) | The full schema is accepted (including `transcode` and `recording` sections, as in `node:config.example.json:69-86`); start fails only when a value **enables** an unimplemented feature: `rtmp.proxyProtocol` / `rtmps.proxyProtocol` true (until M2), `transcode.encoder` other than `none` (until M3), `recording.storage` present (until M4) | `config.example.json` (a G2 deliverable) contains these sections with disabled values; rejecting the sections would reject the shipped example | Reject any presence of the sections |
@@ -22,7 +22,7 @@ This document fixes the design shared by all milestones and the M1 detail. M2–
 |---|---|
 | Language and target | Rust stable (local toolchain 1.98), edition 2024; `rust-version` set in `Cargo.toml`; target `x86_64-unknown-linux-gnu` (G3) |
 | Crate layout | One package `neolab-media-engine`: library (`src/lib.rs`, all modules) + binary (`src/main.rs`), so Rust tests can call modules like the Node in-process tests do |
-| Async runtime | `tokio` (`rt`, `net`, `time`, `signal`, `io-util`, `macros`; from M3 `process` for the FFmpeg children, M3 addendum M3-D1; `test-util` for paused time in tests) with `LocalSet` |
+| Async runtime | `tokio` (`rt`, `net`, `time`, `signal`, `io-util`, `macros`; from M3 `process` for the FFmpeg children, M3 addendum M3-D1; from M4 `fs` for the recording `dir` store, M4 addendum M4-D1; `test-util` for paused time in tests) with `LocalSet` |
 | HTTP server and client | `hyper` 1.x + `hyper-util` + `http-body-util` (HTTP/1.1 keep-alive, as Node design §1). Client for hook and events: `hyper-util` legacy client with `hyper-rustls` |
 | TLS | `rustls` with the `ring` provider, `tokio-rustls`; PEM via `rustls-pki-types`. Outbound trust roots: `webpki-roots` (Mozilla bundle, the same source as Node's bundled roots used by `fetch`) |
 | JSON, URL | `serde_json`; `url` (WHATWG URL Standard, the same rules as Node `new URL`) |
@@ -115,6 +115,7 @@ The traceability document maps all 68 files. Methods:
   - Passthrough media: no normalization (byte-identical).
 - Determinism gate (T2): Node against Node at 1× and at maximum replay speed must give no difference before any Rust comparison is trusted. If Node-vs-Node differs, the difference is reported to the user (requirements S4 last item). T8 (Node vs Rust) uses maximum speed and 1× for the scenarios whose Node-vs-Node result was identical at both.
 - M3 scenarios and the comparison rules T1–T5 for transcoded scenarios: M3 addendum §4.2 (passthrough gate at 1× and maximum speed; transcoded gate at 1×).
+- M4: S6 and S12 also run with recording to a `dir` store; the recording comparison (compared and not-compared items, per-side checks) is M4 requirements Q2 (gate at 1× and maximum speed).
 
 ### 6.4 Comparison (requirements §7)
 

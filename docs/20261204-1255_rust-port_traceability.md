@@ -48,7 +48,7 @@ Golden-hash checks inside RT files are dropped (requirements F2) and covered by 
 | proxy.test.ts | 15 | M2 | RT | |
 | recorder.test.ts | 20 | M4 | RT | |
 | recording-hub.test.ts | 5 | M4 | RT | |
-| recording-process.test.ts | 8 | M1 part, M4 rest | BB | M1 cases: line 95 (`record: true` without storage → `rejected`) and line 221 (recording disabled: metrics exist, gauges 0) |
+| recording-process.test.ts | 8 | M1 part, M4 rest | BB | M1 cases: line 95 (`record: true` without storage → `rejected`) and line 221 (recording disabled: metrics exist, gauges 0). M4: the 7 engine cases are BB; the case at line 75 calls Node's `callHook` in-process and never starts the engine, so its six hook bodies are RT (M4 requirements S3) |
 | recording-storage.test.ts | 20 | M4 | RT | |
 | reload.test.ts | 18 | M2 | RT | |
 | renditions-http.test.ts | 12 | M1 | RT | `hls` ported in full in M1 (design P1) |
@@ -88,7 +88,7 @@ Totals: 68 files, 797 cases (inventory of 2026-12-04). M1: 46 files fully or par
 | `jsfmt`, `nodeerr` against Node-produced vectors | design P2 |
 | enhanced (E-RTMP) packet → `protocol_error` | M1-only behavior (requirements §6), no Node test; removed in M3 (M3-T1) |
 | SIGHUP → `info` log, process keeps running | M1-only behavior, no Node test; removed in M2 (reload) |
-| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test; the `proxyProtocol` rejections are removed in M2, the `transcode.encoder` one in M3 (M3-T3) |
+| each N6 start rejection (exit code 1, stderr) | M1-only behavior, no Node test; the `proxyProtocol` rejections are removed in M2, the `transcode.encoder` one in M3 (M3-T3), the `recording.storage` one in M4 (M4-T3) |
 
 M2 (addendum `docs/20261204-2135_rust-port_M2-design.md` §4):
 
@@ -109,6 +109,12 @@ M3 (addendum `docs/20261205-0030_rust-port_M3-design.md` §4):
 | `mkv` bytes and `command` arguments equal to the live Node modules | FFmpeg contract (requirements S2) |
 | child-process stdio and leak assertions in the transcode-session rig | socketpair FDs, blocking child ends, no extra FD, no zombie, no active timer (design §6.2 RO (d)) |
 
+M4 (addendum `docs/20261205-1530_rust-port_M4-design.md` §3):
+
+| Test | Why |
+|---|---|
+| recorder rig: after the final index, a dropped final index and `close()`, a `Weak` to the connection state is dead, no item is held and no recorder timer is active | M4-D5: leaked connection state or timers per recorded stream are invisible to every functional test |
+
 ## 3. Node requirements
 
 | Requirement | Milestone | Verified by |
@@ -127,9 +133,9 @@ M3 (addendum `docs/20261205-0030_rust-port_M3-design.md` §4):
 | R5.1–R5.4, R5.7, R5.8 LL-HLS output | M1 | RT cutter, scheduler, hls-http, media-pipeline, store-observer; DF |
 | R5.5, R5.6 Shield credential, HTTP TLS | M1 | BB p2-tls; RT bearer |
 | R5.9–R5.15 renditions, transcoding | M1: source rendition, `master.m3u8`, plan; M3: full | M1: RT renditions-http, metadata-v2, transcode-plan; M3: RT rendition, transcode-*; BB transcode-process, e2e/transcode-e2e; RO mkv / command parity, session stdio / leak; DF (M3 transcoded, rules T1–T5); R5.13: M3 load runs (gpu, cpu) |
-| R5.16–R5.19 recording | M4 | RT recorder, recording-*; BB recording-process, e2e/recording-vod |
+| R5.16–R5.19 recording | M4 | RT recorder, recording-*; BB recording-process, e2e/recording-vod; RO recorder rig (M4 addendum §3); DF S6, S12 with recording (M4 requirements Q2) |
 | R6.1–R6.3 events | M1 (M3: `limit_exceeded` at T2) | RT events, rtmp-lifecycle; BB p2-process; DF |
-| R7.1–R7.8 metadata | M1 (M3: transcoded renditions and gaps produced; M4: recording messages) | RT metadata-*, p5-output; BB p3-process, e2e/metadata-builder V1; DF. M4: RT recording-hub |
+| R7.1–R7.8 metadata | M1 (M3: transcoded renditions and gaps produced; M4: recording messages) | RT metadata-*, p5-output; BB p3-process, e2e/metadata-builder V1; DF. M4: RT recording-hub; DF S6, S12 with recording (recording messages) |
 | R8.1, R8.2 control API | M1 | BB p2-process, p2-backend, p3-process |
 | R9.1–R9.6 lifecycle, drain | M1 (M4: recording flush on shutdown) | BB main, p2-process, p5-process. M4: BB recording-process |
 | R9.7 credential reload | M2 | BB p7-reload; RT reload; RO `ignoredKeys` parity |
