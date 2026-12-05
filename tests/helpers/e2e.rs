@@ -3,8 +3,8 @@
 //! not ported: nothing translated so far uses them (`media::ffprobe_streams` is the ffprobe helper).
 //!
 //! Differences from the Node helper:
-//! - `FullOptions::factory` defaults to the placeholder factory whatever the encoder (M3-T4c: `createTranscodeRuntime` then
-//!   picks the FFmpeg factory for `cpu` / `gpu`, as Node does).
+//! - `FullOptions::factory` is passed to `createTranscodeRuntime` as in Node: without one, `encoder: none` uses the placeholder
+//!   factory and `cpu` / `gpu` the FFmpeg transcoder factory.
 //! - `Full::stop` stops the probe (`transcode.probe.stop()`, as `stop` of the Node helper does).
 //! - `Full::base` is `host:port` (the form `helpers::hls::get` takes), not a URL.
 #![allow(dead_code)]
@@ -65,7 +65,7 @@ pub struct FullOptions {
     pub keys: Option<Value>,
     /// The `transcode` config section (default: encoder none).
     pub transcode: Option<Value>,
-    /// The transcoder factory (default: the placeholder).
+    /// The transcoder factory (default: that of `createTranscodeRuntime`).
     pub factory: Option<TranscoderFactory>,
     /// Replaces the encoder probe runner.
     pub runner: Option<ProbeRunner>,

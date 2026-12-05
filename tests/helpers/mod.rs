@@ -4,7 +4,7 @@
 //! `node` subprocess that runs the Node engine's built modules for the Rust-only comparison tests). T5b adds the pipeline
 //! recorder / `digest` / `feed` / ffprobe helpers to `media`, `moof` (`test/helpers/moof.ts`) and `codec_vectors` (`fixture`).
 //! M3-T2 adds `e2e` (`startFull`), `multitrack`, `audio_source` and `fake_transcoder`; M3-T4a adds `transcode_media`
-//! (`test/helpers/transcode-media.ts`).
+//! (`test/helpers/transcode-media.ts`); M3-T4c adds `transcoder_rig` and `transcoded_audio_rig` (`test/helpers/transcoder-rig.ts`, `test/helpers/transcoded-audio-rig.ts`).
 #![allow(dead_code)]
 
 pub mod audio_source;
@@ -26,6 +26,8 @@ pub mod proxy;
 pub mod renditions;
 pub mod rtmp_client;
 pub mod transcode_media;
+pub mod transcoded_audio_rig;
+pub mod transcoder_rig;
 
 use std::cell::RefCell;
 use std::convert::Infallible;

@@ -30,7 +30,8 @@ pub const FRAME_MS: i64 = 40; // 25 fps: exact in ms and in 90 kHz ticks
 pub const AUDIO_RATE: u32 = 48000;
 pub const AUDIO_FRAME: u32 = 1920; // 40 ms at 48 kHz
 
-fn cfg() -> CutterConfig {
+/// `CFG`.
+pub fn cfg() -> CutterConfig {
     CutterConfig {
         part_target_ticks: PART,
         segment_target_ticks: SEG,
@@ -104,7 +105,7 @@ impl Rec {
     pub fn events(&self) -> Vec<Ev> {
         self.events.borrow().clone()
     }
-    fn out(&self) -> Rc<dyn PipelineOutput> {
+    pub fn out(&self) -> Rc<dyn PipelineOutput> {
         Rc::new(RecOut(
             Rc::clone(&self.events),
             Rc::clone(&self.part_snaps),
@@ -191,6 +192,11 @@ pub struct Frame {
 /// `count` frames at 25 fps, a keyframe every `key_every` frames (25) and at the first frame after each jump (`by` ms added
 /// to all later times).
 pub fn make_frames(count: usize, jumps: &[(usize, i64)]) -> Vec<Frame> {
+    make_frames_every(count, 25, jumps)
+}
+
+/// `makeFrames({ count, keyEvery, jumps })`.
+pub fn make_frames_every(count: usize, key_every: usize, jumps: &[(usize, i64)]) -> Vec<Frame> {
     let mut out = Vec::new();
     let mut shift = 0;
     for i in 0..count {
@@ -200,7 +206,7 @@ pub fn make_frames(count: usize, jumps: &[(usize, i64)]) -> Vec<Frame> {
         }
         out.push(Frame {
             t: i as i64 * FRAME_MS + shift,
-            key: i % 25 == 0 || jump.is_some(),
+            key: i % key_every == 0 || jump.is_some(),
             wall: i as i64 * FRAME_MS,
             index: i,
         });

@@ -1125,7 +1125,7 @@ impl Inner {
                     }
                     if let Some(tr) = self.transcoder() {
                         tr.push_audio(&AudioFrame {
-                            pts_ms: t.out_ms,
+                            pts_ms: t.out_ms as f64,
                             data,
                         }); // the transcoder drops it while no session can take it
                     }
@@ -1156,17 +1156,16 @@ impl Inner {
                         }
                     }
                 }
-                self.push_audio_frame(t.out_ms, data)?;
+                self.push_audio_frame(t.out_ms as f64, data)?;
                 Ok(())
             }
         }
     }
 
     /// One AAC access unit at `out_ms` of the output timeline into the shared audio, keeping the audio clock continuous.
-    fn push_audio_frame(&self, out_ms: i64, data: Bytes) -> Result<(), CutterError> {
+    fn push_audio_frame(&self, out_ms: f64, data: Bytes) -> Result<(), CutterError> {
         let frame_samples = i64::from(self.active_frame_samples.get());
-        let ts_ticks =
-            js_round((out_ms as f64 * f64::from(self.active_rate.get())) / 1000.0) as i64;
+        let ts_ticks = js_round((out_ms * f64::from(self.active_rate.get())) / 1000.0) as i64;
         let mut dts = self.audio_next_dts.get().unwrap_or(ts_ticks);
         // RTMP clock ran ahead by more than one frame: move forward, never backward.
         if let Some(next) = self.audio_next_dts.get() {

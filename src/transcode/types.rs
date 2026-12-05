@@ -51,9 +51,10 @@ pub struct TranscoderSource {
 
 /// One AAC access unit (`{ ptsMs, data }`): of the transcoder's output (`ptsMs` on the source timeline, the session base added
 /// back) or one source audio frame handed to the transcoder (`ptsMs` on the output timeline of the pipeline).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioFrame {
-    pub pts_ms: i64,
+    /// A JS number: the session base (`baseTicks / 90`) added back to an integer FLV timestamp is not always an integer.
+    pub pts_ms: f64,
     pub data: Bytes,
 }
 

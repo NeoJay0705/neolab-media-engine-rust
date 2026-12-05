@@ -1,6 +1,6 @@
 //! Port of `node:src/transcode/index.ts` (design §5: `types`, `capacity`, `plan` in M1; M3-T2: the rest of `types` and the
 //! placeholder factory; M3-T3: `probe`, `createTranscodeRuntime` and `pipelineTranscode`; M3-T4a: `mkv`, `flvreader`,
-//! `command`; M3-T4b: `session`). The FFmpeg transcoder factory of `createTranscodeRuntime` and `transcoder` are the next M3 task.
+//! `command`; M3-T4b: `session`; M3-T4c: `transcoder` and the FFmpeg transcoder factory of `createTranscodeRuntime`).
 
 pub mod capacity;
 pub mod command;
@@ -9,6 +9,7 @@ pub mod mkv;
 pub mod plan;
 pub mod probe;
 pub mod session;
+pub mod transcoder;
 pub mod types;
 
 use std::rc::Rc;
@@ -22,6 +23,10 @@ use crate::rtmp::sink::IngestInfo;
 use capacity::TranscodeCapacity;
 use plan::RenditionRole;
 use probe::{EncoderProbe, ProbeRunner};
+pub use transcoder::{
+    ProbeRequester, RESTART_DELAY_MS, SessionLike, StartSession, TranscoderDeps,
+    create_ffmpeg_transcoder_factory, measure_frame_rate,
+};
 use types::{Transcoder, TranscoderFactory, TranscoderHost};
 
 /// `placeholderTranscoderFactory` (`node:src/transcode/index.ts:17`): used with `transcode.encoder: none` (capacity 0: the
@@ -89,7 +94,7 @@ pub struct TranscodeRuntimeOptions {
     /// Replaces the transcoder factory (tests).
     pub factory: Option<TranscoderFactory>,
     pub runner: Option<ProbeRunner>,
-    /// Handed to the FFmpeg transcoder factory (M3-T4c); the placeholder factory never fails or restarts.
+    /// Handed to the FFmpeg transcoder factory; the placeholder factory never fails or restarts.
     pub hooks: Option<TranscodeHooks>,
 }
 
@@ -106,9 +111,20 @@ pub fn create_transcode_runtime(
         logger.clone(),
         opts.runner,
     );
-    // M3-T4c: `createFfmpegTranscoderFactory({ probe, hooks })` for `encoder` cpu / gpu (node:src/transcode/index.ts:44);
-    // until then every encoder uses the placeholder (`opts.hooks` is kept for that factory).
-    let factory = opts.factory.unwrap_or_else(placeholder_transcoder_factory);
+    // `opts.factory ?? (encoder === "none" ? placeholder : createFfmpegTranscoderFactory({ probe, hooks }))`
+    // (node:src/transcode/index.ts:44).
+    let factory = opts.factory.unwrap_or_else(|| {
+        if config.encoder == TranscodeEncoder::None {
+            placeholder_transcoder_factory()
+        } else {
+            create_ffmpeg_transcoder_factory(TranscoderDeps {
+                probe: Rc::new(probe.clone()),
+                hooks: opts.hooks.clone(),
+                now: None,
+                start_session: None,
+            })
+        }
+    });
     TranscodeRuntime {
         config: config.clone(),
         capacity,

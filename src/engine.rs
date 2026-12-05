@@ -5,7 +5,6 @@
 //! `checkDrained`) read them through [`Late`], a set of cells filled once during `run`.
 //!
 //! Cuts (design §5, N6), each marked where it would be:
-//! - M3-T4c: the FFmpeg transcoder factory of `createTranscodeRuntime` (`encoder` cpu / gpu use the placeholder factory).
 //! - M4: the recorder (`recording.storage` is rejected at start).
 //!
 //! SIGHUP reloads the configuration (`reload::create_reloader`, `main.ts:139-140`).
