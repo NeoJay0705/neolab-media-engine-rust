@@ -1,6 +1,6 @@
 # Rust port M3: transcoding report (M3-T5)
 
-Status: **PARTIAL**. The DF runs and the CPU R5.13 runs are complete. The GPU R5.13 runs are pending: the NVIDIA driver currently reports "Driver/library version mismatch" after an OS package update, so the machine needs a reboot first.
+Status: **COMPLETE**. R5.13 is met on the Rust engine for every supported encoder (CPU and GPU), and the transcoded DF scenarios are identical Node vs Rust under rules T1–T5 and T2a. The GPU runs were done after a reboot that fixed an NVIDIA driver / library mismatch.
 
 Design: `docs/20261205-0030_rust-port_M3-design.md` §4 (the R5.13 row) and §4.2 (rules T1–T5). P9 reference figures: Node repository `docs/media-engine-core_P9-abr-ertmp_report.md`. The raw results are not committed.
 
@@ -24,6 +24,7 @@ Command, run twice (two separate runs): `DIFF_ENGINE_B=<rust release binary> DIF
 
 - The source renditions of S15–S17 were byte-identical under T1. S18 renditions were compared by structure under T5.
 - Object counts (init / part / segment) were equal in every rendition.
+- Later, in the M3-T6 regression, S17 differed in 3 of 7 runs. One AAC frame next to a part cut of the compat rendition landed in part 7.0 or 7.1, depending on a ~1 ms arrival race between source audio and FFmpeg output. Node alone places it differently between runs too. Rule T2a (addendum §4.2, round 5) now compares the audio of structure-compared renditions as one sequence. With it, S17 was IDENTICAL 3/3, and S1–S18 were IDENTICAL in a full 1× run; that run included one moved frame, which T2a absorbed.
 - The byte equality of transcoded objects changes from run to run. For example, S18 rendition 1 was 25/25 byte-equal parts in run 1 but 1/25 in run 2. FFmpeg's bytes are not reproducible run to run, so only the structure rules T2–T4 are meaningful for them. This confirms the reason for rule M3-C2.
 
 ## 3. R5.13, Rust engine, CPU encoder
@@ -80,10 +81,23 @@ Latency is p50 / p95 / max in ms, overall across renditions.
 - **Capacity:** it equals P9. The first failing step fails for the same reason as in P9 (input backlog of the newest stream).
 - **Engine CPU:** the engine itself used 1–14 % of one core; FFmpeg used the rest.
 
-## 4. R5.13, Rust engine, GPU encoder (pending)
+## 4. R5.13, Rust engine, GPU encoder
 
-Runs to do after the reboot, as in P9:
-- GPU H.264 1080p30 and GPU HEVC 1080p30 (`--encoder gpu --max-encoders 8`);
-- GPU H.264 1080p60.
+Commands: `ENGINE_BIN=<rust release binary> npm run loadtest -- --mode transcode --encoder gpu --max-encoders 8 --source h264|hevc --source-fps 30|60`, with the tool defaults. The engine process was checked with `ps` in every run.
 
-The same reboot is needed for the BB case `transcode-process` "gpu with the real ffmpeg on this machine starts", which is currently skipped by its NVENC guard.
+| Case | Step | Admitted (encoders) | p50 / p95 / max | Lowest fps | Outcome |
+|---|---|---|---|---|---|
+| GPU H.264 1080p30 | 1 | yes (3/8) | 151.1 / 172.3 / 173.4 | 29.995 | ok |
+| | 2 | yes (6/8) | 151.4 / 173.4 / 212.6 | 29.995 | ok |
+| | 3 | no: T1 `transcode_capacity` | – | – | stop: `admission_failed` |
+| GPU HEVC 1080p30 + compat | 1 | yes (4/8) | 150.5 / 172.4 / 174.7 | 29.995 | ok |
+| | 2 | yes (8/8) | 150.3 / 172.2 / 193.1 | 29.995 | ok |
+| | 3 | no: T1 `transcode_capacity` | – | – | stop: `admission_failed` |
+| GPU H.264 1080p60 source | 1 | yes (3/8) | 86.4 / 88.3 / 88.4 | 29.995 | ok |
+| | 2 | yes (6/8) | 85.1 / 87.6 / 104.8 | 29.995 | ok |
+| | 3 | no: T1 `transcode_capacity` | – | – | stop: `admission_failed` |
+
+- **Result:** R5.13 is **met** for GPU. The worst p95 at an admitted step was 173.4 ms; P9's worst was 173 ms. No transcoder failure or restart occurred.
+- **Capacity:** it equals P9: 2 streams in each case, limited by `maxEncoders` 8, the GeForce NVENC session limit.
+- **Latency and load:** p50 / p95 are within about 2 ms of P9 (H.264: 149 / 171 / 173 at 1 stream; HEVC: 151 / 173 / 174; 1080p60: 85 / 86 / 87). NVENC utilization was 18 % at 8 sessions (P9: 17 %).
+- **BB:** `transcode-process` passed 8/8 with 0 skipped in 3 runs through an `exec` wrapper, including the real NVENC case.
