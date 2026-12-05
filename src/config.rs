@@ -6,8 +6,6 @@
 //!
 //! Numbers that Node keeps as JS Numbers are stored as `u64` (ports as `u16`) after validation; a value
 //! above `u64::MAX` (accepted by Node where the key has no upper bound) saturates.
-//!
-//! The Node file has no start rejections: [`check_supported`] / [`load_config_for_start`] add the ones that remain (design §1 N6: `recording.storage`, until M4).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -554,29 +552,6 @@ impl Config {
         rec.insert("indexIntervalMs".into(), json!(rc.index_interval_ms));
         o.insert("recording".into(), Value::Object(rec));
         Value::Object(o)
-    }
-}
-
-/// `load_config` plus the start rejections of design §1 N6 that remain (`recording.storage`, until M4). This is what the
-/// binary uses.
-pub fn load_config_for_start(path: &str) -> Result<Config, ConfigError> {
-    let config = load_config(path)?;
-    check_supported(&config)?;
-    Ok(config)
-}
-
-/// Design §1 N6: the full schema is accepted, but a value that enables a feature this build does not have yet
-/// fails the start. Each rejection is one problem; all that apply are reported together.
-// TODO(M4): the recording.storage one. (The transcode.encoder one ended with M3-T3.)
-pub fn check_supported(config: &Config) -> Result<(), ConfigError> {
-    let mut problems = Vec::new();
-    if config.recording.storage.is_some() {
-        problems.push("recording.storage: not supported by this build yet (M4)".to_string());
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(ConfigError::new(problems))
     }
 }
 

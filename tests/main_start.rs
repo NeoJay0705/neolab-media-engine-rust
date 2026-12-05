@@ -1,4 +1,4 @@
-//! RO: `main` start failures through the binary: each remaining N6 rejection (design §1, `recording.storage` until M4) exits 1 with the ConfigError text on stderr;
+//! RO: `main` start failures through the binary: a config with `recording.storage` starts and stops (M4);
 //! the failures that Node has too (a missing TLS file, a port in use) have the same stderr bytes as
 //! `node $NODE_ENGINE_DIR/dist/main.js --config <file>` for the same file.
 
@@ -82,24 +82,14 @@ fn stdout_msgs(o: &Output) -> Vec<String> {
         .collect()
 }
 
-fn rejected(name: &str, c: &Value, problem: &str) {
-    let o = rust(&Cfg::new(name, c));
-    assert_eq!(o.status.code(), Some(1), "{name}");
-    assert_eq!(
-        String::from_utf8_lossy(&o.stderr),
-        format!("invalid config:\n  - {problem}\n"),
-        "{name}"
-    );
-    assert!(
-        o.stdout.is_empty(),
-        "{name}: nothing is logged before the rejection"
-    );
-}
-
+/// M4: a config with `recording.storage` starts (the N6 rejection ended with M4-T3): every listener is bound, and SIGTERM
+/// exits 0 (the recorder closes first, with nothing to flush).
 #[test]
-fn n6_recording_storage_exits_1() {
+fn recording_storage_starts_and_stops_with_exit_0() {
+    use std::io::{BufRead, BufReader};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("main-start-recording");
     for (i, storage) in [
-        json!({ "type": "dir", "path": "/does/not/matter" }),
+        json!({ "type": "dir", "path": dir }),
         json!({ "type": "s3", "endpoint": "https://s3.example.com", "region": "r", "bucket": "b", "accessKeyId": "k", "secretAccessKey": "s" }),
     ]
     .into_iter()
@@ -107,26 +97,49 @@ fn n6_recording_storage_exits_1() {
     {
         let mut c = startable();
         c["recording"] = json!({ "storage": storage });
-        rejected(
-            &format!("storage-{i}"),
-            &c,
-            "recording.storage: not supported by this build yet (M4)",
+        c["transcode"] = json!({ "encoder": "none" });
+        let cfg = Cfg::new(&format!("storage-{i}"), &c);
+        let mut child = Command::new(BIN)
+            .arg("--config")
+            .arg(&cfg.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut msgs = Vec::new();
+        loop {
+            let mut line = String::new();
+            if out.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let m = serde_json::from_str::<Value>(&line).unwrap()["msg"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let done = m == "rtmp listening";
+            msgs.push(m);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            msgs,
+            [
+                "engine starting",
+                "http listening",
+                "control listening",
+                "metrics listening",
+                "rtmp listening"
+            ],
+            "storage-{i}"
         );
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "storage-{i}");
+        assert!(o.stderr.is_empty(), "storage-{i}");
     }
-}
-
-#[test]
-fn n6_transcode_encoder_next_to_recording_storage_adds_no_rejection() {
-    // M3-T3: `transcode.encoder` cpu / gpu is no longer rejected; only the recording.storage problem is reported.
-    let mut c = startable();
-    c["transcode"] = json!({ "encoder": "cpu" });
-    c["recording"] = json!({ "storage": { "type": "dir", "path": "/does/not/matter" } });
-    let o = rust(&Cfg::new("several", &c));
-    assert_eq!(o.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&o.stderr),
-        "invalid config:\n  - recording.storage: not supported by this build yet (M4)\n"
-    );
 }
 
 #[test]

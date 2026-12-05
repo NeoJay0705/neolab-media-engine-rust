@@ -4,9 +4,6 @@
 //! later (`rtmp`, `drain`, `metadata`, `http`, `control`, `metricsServer` in the metrics sources, the drain callback and
 //! `checkDrained`) read them through [`Late`], a set of cells filled once during `run`.
 //!
-//! Cuts (design §5, N6), each marked where it would be:
-//! - M4: the recorder (`recording.storage` is rejected at start).
-//!
 //! SIGHUP reloads the configuration (`reload::create_reloader`, `main.ts:139-140`).
 
 use std::cell::{Cell, OnceCell};
@@ -35,10 +32,12 @@ use crate::media::pipeline::{PipelineDeps, create_media_pipeline};
 use crate::media::rendition::PipelineOutput;
 use crate::metadata::hub::{MetadataHub, MetadataHubOptions, MetadataStore};
 use crate::metrics::engine::{
-    EngineMetricSources, EngineMetrics, TranscodeSource, create_engine_metrics,
+    EngineMetricSources, EngineMetrics, RecordingSource, TranscodeSource, create_engine_metrics,
 };
 use crate::metrics::server::{MetricsServer, MetricsServerOptions, create_metrics_server};
 use crate::nodeerr;
+use crate::recording::recorder::{Recorder, RecorderOptions, RecorderStore};
+use crate::recording::storage::create_object_store;
 use crate::reload::credentials::Credentials;
 use crate::reload::{ReloadDeps, create_reloader};
 use crate::rtmp::lifecycle::{LifecycleObserver, Snapshot};
@@ -60,6 +59,8 @@ struct Late {
     http: OnceCell<HttpServer>,
     control: OnceCell<ControlServer>,
     metrics_server: OnceCell<MetricsServer>,
+    /// The recorder (absent without `recording.storage`); the metrics gauge reads it.
+    recorder: OnceCell<Rc<Recorder>>,
 }
 
 /// The state of `run`'s closures: `waitTimer`, `waitDone`, `closing`, `finishWait`, `checkDrained`, `onSignal`.
@@ -70,6 +71,7 @@ struct Engine {
     store: HlsStore,
     probe: EncoderProbe,
     late: Rc<Late>,
+    recorder: Option<Rc<Recorder>>,
     wait_timer: Cell<Option<TimerId>>,
     wait_done: Cell<bool>,
 }
@@ -97,9 +99,10 @@ fn guarded(logger: &Logger, what: &str, f: impl FnOnce() -> Result<(), String>) 
     }
 }
 
-/// The store observer of `run`: one observer that calls the hub (M4: then the recorder).
+/// The store observer of `run`: one observer that calls the hub, then the recorder (main.ts:75-84).
 struct FanOut {
     metadata: Rc<MetadataHub>,
+    recorder: Option<Rc<Recorder>>,
     logger: Logger,
 }
 
@@ -114,7 +117,12 @@ impl StoreObserver for FanOut {
         guarded(&self.logger, "metadata", || {
             self.metadata.change(connection_id, stream_id, ver, change)
         });
-        // M4: `if (recorder !== undefined) guarded("recorder", () => recorder.change(...))` (main.ts:78).
+        if let Some(r) = &self.recorder {
+            guarded(&self.logger, "recorder", || {
+                r.change(connection_id, stream_id, ver, change);
+                Ok(())
+            });
+        }
         Ok(())
     }
 
@@ -122,7 +130,12 @@ impl StoreObserver for FanOut {
         guarded(&self.logger, "metadata", || {
             self.metadata.removed(connection_id, stream_id)
         });
-        // M4: `guarded("recorder", () => recorder.removed(...))` (main.ts:82).
+        if let Some(r) = &self.recorder {
+            guarded(&self.logger, "recorder", || {
+                r.removed(connection_id, stream_id);
+                Ok(())
+            });
+        }
         Ok(())
     }
 }
@@ -145,7 +158,12 @@ impl LifecycleObserver for EngineObserver {
     }
     fn closed(&self, s: &Snapshot, reason: CloseReason) {
         self.engine.events.closed(s, reason);
-        // M4: `if (recorder !== undefined) guarded("recorder", () => recorder.closed(s.connectionId))` (main.ts:120).
+        if let Some(r) = &self.engine.recorder {
+            guarded(&self.engine.logger, "recorder", || {
+                r.closed(&s.connection_id);
+                Ok(())
+            }); // main.ts:120
+        }
         if let Some(m) = &self.metrics {
             m.connection_closed(reason);
         }
@@ -203,7 +221,11 @@ impl Engine {
 
     /// The `try` block of `closing`. The close calls cannot fail here, so the `Err` arm is the shape of Node's `catch`.
     async fn shutdown_steps(&self) -> Result<(), String> {
-        // M4: `await recorder?.close(config.shutdown.recordingFlushTimeoutMs)` (main.ts:153).
+        // P10 D11: before the metadata flush, which delivers the drop notifications (main.ts:153).
+        if let Some(r) = &self.recorder {
+            r.close(self.config.shutdown.recording_flush_timeout_ms)
+                .await;
+        }
         let (Some(metadata), Some(http), Some(control), Some(rtmp)) = (
             self.late.metadata.get(),
             self.late.http.get(),
@@ -293,11 +315,16 @@ fn make_sink_factory(
     logger: Logger,
     store: HlsStore,
     transcode: Rc<TranscodeRuntime>,
+    recorder: Option<Rc<Recorder>>,
 ) -> SinkFactory {
     Rc::new(
         move |info: IngestInfo, ctl: SinkControl| -> Result<Rc<dyn MediaSink>, SinkError> {
-            // M4: `if (info.record === true) recorder?.track(connectionId, streamId)` (main.ts:99), before the pipeline can
-            // produce changes.
+            // main.ts:99: before the pipeline can produce changes.
+            if info.record
+                && let Some(r) = &recorder
+            {
+                r.track(&info.connection_id, &info.stream_id);
+            }
             let output = store.output(&info.connection_id, &info.stream_id);
             // `pipelineTranscode(transcode, info)` (transcode/index.ts:49).
             let transcode = pipeline_transcode(&transcode, &info);
@@ -425,8 +452,17 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
                 in_use: Box::new(move || c_in.in_use() as f64),
                 limit: Box::new(move || c_limit.limit() as f64),
             }),
-            // M4: `recording: { bufferBytes, limitBytes }` when `config.recording.storage` is set (main.ts:42).
-            recording: None,
+            // main.ts:42: only when `config.recording.storage` is set.
+            recording: config.recording.storage.is_some().then(|| {
+                let l = Rc::clone(&late);
+                let max = config.recording.max_buffer_bytes as f64;
+                RecordingSource {
+                    buffer_bytes: Box::new(move || {
+                        l.recorder.get().map_or(0.0, |r| r.buffer_bytes() as f64)
+                    }),
+                    limit_bytes: Box::new(move || max),
+                }
+            }),
         }))
     });
 
@@ -474,9 +510,40 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         backlog_threshold_bytes: None,
     })?);
     let _ = late.metadata.set(Rc::clone(&metadata));
-    // M4: P10 D1: with storage configured, the recorder observes the same store (main.ts:55-68).
+    // P10 D1: with storage configured, the recorder observes the same store; ONE observer calls the hub, then the
+    // recorder (main.ts:55-68).
+    let recorder: Option<Rc<Recorder>> = config.recording.storage.as_ref().map(|storage| {
+        let notify_hub = Rc::clone(&metadata);
+        let (dropped, failed) = (metrics.clone(), metrics.clone());
+        let recorder = Recorder::new(RecorderOptions {
+            store: Rc::new(store.clone()) as Rc<dyn RecorderStore>,
+            object_store: create_object_store(storage),
+            prefix: storage.prefix().to_string(),
+            recording: config.recording.clone(),
+            node_id: config.node_id.clone(),
+            boot_id: boot_id.clone(),
+            notify: Rc::new(move |connection_id, stream_id, message| {
+                notify_hub.recording(connection_id, stream_id, &message);
+            }),
+            on_dropped: Some(Rc::new(move || {
+                if let Some(m) = &dropped {
+                    m.recording_segment_dropped();
+                }
+            })),
+            on_upload_failure: Some(Rc::new(move || {
+                if let Some(m) = &failed {
+                    m.recording_upload_failure();
+                }
+            })),
+            logger: Some(logger.clone()),
+            now: None,
+        });
+        let _ = late.recorder.set(Rc::clone(&recorder));
+        recorder
+    });
     store.set_observer(Rc::new(FanOut {
         metadata: Rc::clone(&metadata),
+        recorder: recorder.clone(),
         logger: logger.clone(),
     }))?;
 
@@ -507,6 +574,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         store: store.clone(),
         probe: transcode.probe.clone(),
         late: Rc::clone(&late),
+        recorder: recorder.clone(),
         wait_timer: Cell::new(None),
         wait_done: Cell::new(false),
     });
@@ -520,6 +588,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
             logger.clone(),
             store.clone(),
             Rc::clone(&transcode),
+            recorder.clone(),
         ),
     );
     rtmp_opts.credentials = Some(Rc::clone(&credentials));

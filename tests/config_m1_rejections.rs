@@ -1,9 +1,7 @@
-//! Rust-only (RO): the start rejections of design §1 N6 that remain after M3-T3 (`recording.storage`; the `transcode.encoder` rejection ended with M3-T3), and `config.example.json` through the start path.
-//! The Node engine has no counterpart: its `loadConfig` accepts these values.
+//! Rust-only (RO): `config.example.json` through the start path, and the values that the N6 start rejections used to refuse
+//! (`transcode.encoder`, ended with M3-T3; `recording.storage`, ended with M4-T3): `load_config` accepts them, as Node does.
 
-use neolab_media_engine::config::{
-    ConfigError, check_supported, load_config, load_config_for_start, parse_config,
-};
+use neolab_media_engine::config::load_config;
 use serde_json::{Value, json};
 
 fn example() -> Value {
@@ -20,11 +18,6 @@ fn with(section: &str, key: &str, value: Value) -> Value {
         .unwrap()
         .insert(key.to_string(), value);
     v
-}
-
-fn start_error(config: &Value) -> ConfigError {
-    let parsed = parse_config(config).expect("the full schema accepts the value");
-    check_supported(&parsed).unwrap_err()
 }
 
 struct TmpFile(std::path::PathBuf);
@@ -46,7 +39,7 @@ impl Drop for TmpFile {
 
 #[test]
 fn config_example_json_loads_without_problems() {
-    let c = load_config_for_start("config.example.json").unwrap();
+    let c = load_config("config.example.json").unwrap();
     assert_eq!(c.node_id, "node-1");
     assert_eq!(load_config("config.example.json").unwrap(), c);
 }
@@ -56,7 +49,7 @@ fn rtmps_without_proxy_protocol_is_accepted() {
     let mut cfg = example();
     cfg["rtmps"] = json!({ "certPath": "/c.pem", "keyPath": "/k.pem" });
     let f = TmpFile::new("rtmps-plain", &cfg);
-    assert!(load_config_for_start(f.path()).is_ok());
+    assert!(load_config(f.path()).is_ok());
 }
 
 #[test]
@@ -65,37 +58,26 @@ fn transcode_encoder_cpu_and_gpu_are_accepted() {
     for encoder in ["none", "cpu", "gpu"] {
         let cfg = with("transcode", "encoder", json!(encoder));
         let f = TmpFile::new(&format!("encoder-{encoder}"), &cfg);
-        assert!(load_config_for_start(f.path()).is_ok(), "{encoder}");
-        assert!(
-            check_supported(&parse_config(&cfg).unwrap()).is_ok(),
-            "{encoder}"
-        );
+        assert!(load_config(f.path()).is_ok(), "{encoder}");
     }
 }
 
 #[test]
-fn recording_storage_present_is_rejected() {
+fn recording_storage_present_is_accepted() {
+    // M4-T3: the N6 rejection of `recording.storage` is gone; the config loads and the storage is kept.
     for storage in [
         json!({ "type": "dir", "path": "/tmp/x" }),
         json!({ "type": "s3", "endpoint": "https://s3.example.com", "region": "r", "bucket": "b", "accessKeyId": "k", "secretAccessKey": "s" }),
     ] {
         let cfg = with("recording", "storage", storage);
         let f = TmpFile::new("storage", &cfg);
-        let e = load_config_for_start(f.path()).unwrap_err();
-        assert_eq!(
-            e.problems,
-            ["recording.storage: not supported by this build yet (M4)"]
-        );
-        assert_eq!(
-            e.to_string(),
-            "invalid config:\n  - recording.storage: not supported by this build yet (M4)"
-        );
+        let c = load_config(f.path()).unwrap();
+        assert!(c.recording.storage.is_some());
     }
 }
 
 #[test]
-fn rejections_apply_after_a_successful_parse_and_do_not_hide_parse_problems() {
-    // A config with a parse problem reports only the parse problems, even when it also enables a rejected feature.
+fn parse_problems_are_still_reported_next_to_a_recording_storage() {
     let mut cfg = with(
         "recording",
         "storage",
@@ -103,20 +85,6 @@ fn rejections_apply_after_a_successful_parse_and_do_not_hide_parse_problems() {
     );
     cfg["rtmp"]["port"] = json!(70000);
     let f = TmpFile::new("parse-first", &cfg);
-    let e = load_config_for_start(f.path()).unwrap_err();
+    let e = load_config(f.path()).unwrap_err();
     assert_eq!(e.problems, ["rtmp.port: must be an integer 0..65535"]);
-}
-
-#[test]
-fn the_recording_storage_rejection_stands_alone_next_to_a_transcode_encoder() {
-    // The transcode.encoder value adds no problem (M3-T3): only the recording.storage one is reported.
-    let mut cfg = with("transcode", "encoder", json!("cpu"));
-    cfg["recording"]["storage"] = json!({ "type": "dir", "path": "/x" });
-    let f = TmpFile::new("all", &cfg);
-    let e = load_config_for_start(f.path()).unwrap_err();
-    assert_eq!(
-        e.problems,
-        ["recording.storage: not supported by this build yet (M4)"]
-    );
-    assert_eq!(start_error(&cfg).problems.len(), 1);
 }

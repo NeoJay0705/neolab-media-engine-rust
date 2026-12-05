@@ -1,7 +1,7 @@
 //! Translation of `test/config.test.ts` of the Node engine (RT): same cases, same inputs, same expected values.
 //!
-//! The tests call `load_config` (the port of `loadConfig`); the M1 start rejections (design §1 N6) are not part of it
-//! and are tested in `config_m1_rejections.rs`.
+//! The tests call `load_config` (the port of `loadConfig`); there are no start rejections any more (design §1 N6 ended with M4-T3);
+//! `config_m1_rejections.rs` keeps the RO checks of the values that used to be rejected.
 //! `Object.isFrozen` assertions have no Rust counterpart (a `Config` value has no interior mutability) and are left out.
 //! `"x" in obj` checks become `Option::is_none()` on the optional field.
 

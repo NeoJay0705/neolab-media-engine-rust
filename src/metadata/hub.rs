@@ -5,7 +5,7 @@
 //! Design P7: the response of a subscription has a write queue with a byte count, the high-water rule, a need-drain flag
 //! and a drain notification (`ResponseHandle::{write, writable_length, writable_need_drain, on_drain}`;
 //! node:hub.ts:144,186-187,222,334,352-357).
-//! M4: `MetadataHub::recording` is where the recorder (producer of `RecordingMessage`) will notify; there is no producer yet.
+//! `MetadataHub::recording` is where the recorder (producer of `RecordingMessage`) notifies (M4-T3 wires it in `engine`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -834,7 +834,7 @@ impl MetadataHub {
     }
 
     /// P10 D10: forwards a recorder notification; no `ver`, works for connections the subscriptions do not know.
-    /// M4: the recorder calls this.
+    /// The recorder calls this (main.ts: `notify`).
     pub fn recording(&self, _connection_id: &str, stream_id: &str, message: &RecordingMessage) {
         if self.inner.closing.get() || self.inner.subs.borrow().is_empty() {
             return;

@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::process::exit;
 
-use neolab_media_engine::config::load_config_for_start;
+use neolab_media_engine::config::load_config;
 use neolab_media_engine::engine;
 
 fn config_path_from_argv(argv: &[String]) -> Option<&str> {
@@ -31,7 +31,7 @@ fn main() {
         stderr_line("error: missing --config <path>\n");
         exit(1);
     };
-    let config = match load_config_for_start(path) {
+    let config = match load_config(path) {
         Ok(c) => c,
         Err(e) => {
             stderr_line(&format!("{e}\n"));
