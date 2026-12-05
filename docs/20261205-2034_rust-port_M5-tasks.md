@@ -1,6 +1,6 @@
 # rust-port — M5 tasks
 
-Status: CONFIRMED by the user on 2026-12-05 together with the design (round 2). Reviewed together with the design by review-agent-fable (design §7). Not started.
+Status: CONFIRMED by the user on 2026-12-05 together with the design (round 2). Reviewed together with the design by review-agent-fable (design §7). T1–T5 done; T6 (review) next.
 
 Design: `docs/20261205-1955_rust-port_M5-design.md` (cited as "M5-Dn", "Vn"). Requirements: `docs/20261205-1755_rust-port_M5-requirements.md` (cited as "M5 req"). "Node repo" = the Node engine repository, branch `rust-port-harness`.
 
@@ -20,3 +20,8 @@ Rules: code and tests by subagents, documents, pushes and the token by the main 
 
 | Task | Commit | Result |
 |---|---|---|
+| M5-T1 | Node `79cc9a9` (the P8 pin), Rust `976dff8` | Node diff: case 1 and its import only; typecheck passes. V1 on image `sha256:ca465fe5e3aa…`: `e2e/container` 5 passed, 0 skipped; `id -u = 1000`; `/app` = `["neolab-media-engine"]`; FFmpeg 7.1.5; GPU case from a cold cache, start check 6630 ms; M5-D10 exit 0 (re-run by the main agent); image config user `engine`, entrypoint, cmd and env as M5-D1 |
+| M5-T2 | `dac1221` | Files match M5-D4 – M5-D7, M5-D10 (folded commands checked by the main agent); YAML parses; fmt and clippy clean on 1.98.1; the `ci` BB command locally 10 files, 55 passed; the `e2e` file list matches exactly the six files (`vitest list`) |
+| M5-T3 | pushes only | Node `rust-port-harness` and this repository's `main` pushed (SSH `pushurl`) after the push check. V2: `ci` run 47521023870 on `dac1221` `success` in 7 min; toolchain 1.98.1; `cargo test` 932 passed, 1 ignored; BB 10 files, 54 passed, 1 skipped with `skipping NVENC GPU test: no usable h264_nvenc encoder`; image built; no Node.js. V3: `e2e` run 47521057243 (started with the token) on `dac1221` `success` in 7 min: 6 files, 20 passed, 1 skipped (the container GPU case, by name); `recording_s3` 1 passed |
+| M5-T4 | `661ae99` | V4: every diff hunk against the Node sources maps to M5-D11 (a)–(d); one added correctness qualifier: the PRISM device test was done on the Node engine. Traceability rows updated. Not pushed yet |
+| M5-T5 | — (runs only) | On Rust `661ae99` (code = `dac1221`), Node `79cc9a9`: `cargo test` 932 passed, 1 ignored; BB process 10 files, 55 passed, 0 skipped; BB e2e 6 files, 21 passed, 0 skipped (image `ca465fe5e3aa`, built from unchanged inputs); `recording_s3` 1 passed; DF speed 1 S1–S20 identical (20/20); DF B at max S1–S9, S11–S14, S19, S20 identical (15/15; S10 real-time only). Pin SHA and toolchain versions agree. Logs checked by the main agent |
