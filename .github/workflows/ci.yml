@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build the release binary
+        run: cargo build --release --locked
+      # The GPU case of transcode-process skips on the runner and logs its reason.
+      - name: Black-box process tests
+        working-directory: node-engine
+        run: >-
+          ENGINE_BIN="$GITHUB_WORKSPACE/target/release/neolab-media-engine"
+          npx vitest run
+          test/main.test.ts
+          test/metrics-process.test.ts
+          test/p2-backend.test.ts
+          test/p2-process.test.ts
+          test/p2-tls.test.ts
+          test/p3-process.test.ts
+          test/p5-process.test.ts
+          test/p7-reload.test.ts
+          test/recording-process.test.ts
+          test/transcode-process.test.ts
+      - name: Build the container image
+        run: docker build -t neolab-media-engine:ci .
+      - name: The image must contain no Node.js
+        run: >-
+          docker run --rm --entrypoint sh neolab-media-engine:ci
+          -c 'if command -v node || command -v nodejs; then exit 1; fi'

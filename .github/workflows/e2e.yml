@@ -1,0 +1,35 @@
+name: e2e
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Build the release binary
+        run: cargo build --release --locked
+      - name: Build the container image
+        run: docker build -t neolab-media-engine:e2e .
+      # One file at a time: the CPU transcoding tests assert frame rate and bit
+      # rate on a 4 vCPU runner. GPU cases skip without a GPU.
+      - name: Node end-to-end tests
+        working-directory: node-engine
+        run: >-
+          ENGINE_BIN="$GITHUB_WORKSPACE/target/release/neolab-media-engine"
+          ENGINE_IMAGE=neolab-media-engine:e2e
+          npx vitest run --config vitest.e2e.config.ts --reporter=verbose --no-file-parallelism
+          test/e2e/container.test.ts
+          test/e2e/ertmp-e2e.test.ts
+          test/e2e/ingest-compat.test.ts
+          test/e2e/metadata-builder.test.ts
+          test/e2e/recording-vod.test.ts
+          test/e2e/transcode-e2e.test.ts
+      # Needs Docker: starts a SeaweedFS container.
+      - name: S3 recording test
+        run: cargo test --locked --test recording_s3 -- --ignored
