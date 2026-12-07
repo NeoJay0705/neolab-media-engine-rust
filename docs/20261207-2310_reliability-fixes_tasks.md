@@ -12,5 +12,5 @@ Design: `docs/20261207-2310_reliability-fixes_design.md`. Every task: implemente
 | T6 | R1.6 / D6 | `src/hls/waiters.rs` | Existing waiter tests unchanged; many-held test | DONE |
 | T7 | R1.7 / D7 | `src/hls/store.rs`, `src/recording/recorder.rs`, `src/transcode/*`, `src/metadata/hub.rs`, `src/rtmp/connection.rs` | Wall-clock-step tests per site | DONE |
 | T8 | R1.10 / D10 | `src/config.rs` | Boundary tests per key  Also bounds `hls.maxSegmentDurationSec` to 715827 (3 × it × 1000 ms is the default hold timer) | DONE |
-| T9 | R1.11 / D11 | `docs/operations.md` | Main agent writes | TODO |
+| T9 | R1.11 / D11 | `docs/operations.md` | Main agent writes | DONE |
 | T10 | all | — | Node black-box process tests (CI list) against the release binary; review by `review-agent-neon` | TODO |
