@@ -298,6 +298,67 @@ fn redacted(key: &str) -> bool {
     REDACTED_KEYS.contains(&key)
 }
 
+/// One complete line (with its newline): the shared formatting of [`Logger::log`] and [`log_from_any_thread`].
+/// `ts`, `level` and `msg` first and last-writer-wins over `base` and `fields`; secrets dropped; JS number form.
+fn format_line<'a>(
+    now_ms: i64,
+    level: LogLevel,
+    msg: &str,
+    base: &[(String, Value)],
+    fields: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> String {
+    let reserved = [
+        ("ts", Value::String(iso_string(now_ms))),
+        ("level", Value::String(level.as_str().to_string())),
+        ("msg", Value::String(msg.to_string())),
+    ];
+    let mut record: Map<String, Value> = Map::new();
+    for (k, v) in &reserved {
+        record.insert((*k).to_string(), v.clone());
+    }
+    for (k, v) in base {
+        record.insert(k.clone(), v.clone());
+    }
+    for (k, v) in fields {
+        record.insert(k.to_string(), v.clone());
+    }
+    for (k, v) in reserved {
+        record.insert(k.to_string(), v);
+    }
+    let mut line = json_stringify(&Value::Object(record), &redacted);
+    line.push('\n');
+    line
+}
+
+/// Logs one line of a logger without base fields from any thread (the engine `Logger` is `Rc`). The line has the text
+/// `Logger::log` gives and goes to the process-wide stdout queue; lines below the configured minimum level are dropped.
+pub fn log_from_any_thread(level: LogLevel, msg: &str, fields: Vec<(String, Value)>) {
+    log_to_queue(stdout_queue(), now_ms(), level, msg, fields);
+}
+
+/// [`log_from_any_thread`] for a given queue and time (`now_ms`: milliseconds since the epoch). The queue's minimum level
+/// applies; unknown means every level.
+pub fn log_to_queue(
+    queue: &LogQueue,
+    now_ms: i64,
+    level: LogLevel,
+    msg: &str,
+    fields: Vec<(String, Value)>,
+) {
+    let min = queue.shared.min_level.load(Ordering::Relaxed);
+    if min != LEVEL_UNKNOWN && (level as u8) < min {
+        return;
+    }
+    let line = format_line(
+        now_ms,
+        level,
+        msg,
+        &[],
+        fields.iter().map(|(k, v)| (k.as_str(), v)),
+    );
+    queue.push(&line);
+}
+
 struct Inner {
     sink: LogSink,
     now: Clock,
@@ -339,27 +400,13 @@ impl Logger {
         if level < inner.min {
             return;
         }
-        let ts = Value::String(iso_string((inner.now)()));
-        let reserved = [
-            ("ts", ts),
-            ("level", Value::String(level.as_str().to_string())),
-            ("msg", Value::String(msg.to_string())),
-        ];
-        let mut record: Map<String, Value> = Map::new();
-        for (k, v) in &reserved {
-            record.insert((*k).to_string(), v.clone());
-        }
-        for (k, v) in &inner.base {
-            record.insert(k.clone(), v.clone());
-        }
-        for (k, v) in fields {
-            record.insert((*k).to_string(), v.clone());
-        }
-        for (k, v) in reserved {
-            record.insert(k.to_string(), v);
-        }
-        let mut line = json_stringify(&Value::Object(record), &redacted);
-        line.push('\n');
+        let line = format_line(
+            (inner.now)(),
+            level,
+            msg,
+            &inner.base,
+            fields.iter().map(|(k, v)| (*k, v)),
+        );
         (inner.sink)(&line);
     }
 

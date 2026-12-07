@@ -25,3 +25,4 @@ pub mod rtmp;
 pub mod task;
 pub mod tls;
 pub mod transcode;
+pub mod watchdog;

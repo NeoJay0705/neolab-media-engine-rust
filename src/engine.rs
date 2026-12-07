@@ -207,6 +207,8 @@ impl Engine {
     fn closing(self: Rc<Self>) {
         self.logger.info("engine stopping", &[]);
         self.probe.stop(); // main.ts:151
+        // R1.9 (design D9): ends the process when an await below never finishes (a peer that stops reading).
+        let _ = crate::watchdog::start_engine_shutdown_watchdog(self.shutdown_budget());
         crate::task::spawn(async move {
             match self.shutdown_steps().await {
                 Ok(()) => log::exit(0),
@@ -216,6 +218,22 @@ impl Engine {
                 }
             }
         });
+    }
+
+    /// Time the shutdown may take: the recorder flush (when recording is configured) + 2 × the flush timeout
+    /// (metadata, events) + 3000 ms (listener close 1 s, log flush 1 s, margin 1 s).
+    fn shutdown_budget(&self) -> std::time::Duration {
+        let sd = &self.config.shutdown;
+        let recording = if self.config.recording.storage.is_some() {
+            sd.recording_flush_timeout_ms
+        } else {
+            0
+        };
+        std::time::Duration::from_millis(
+            recording
+                .saturating_add(sd.flush_timeout_ms.saturating_mul(2))
+                .saturating_add(3000),
+        )
     }
 
     /// The `try` block of `closing`. The close calls cannot fail here, so the `Err` arm is the shape of Node's `catch`.
