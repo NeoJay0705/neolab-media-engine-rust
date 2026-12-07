@@ -301,6 +301,12 @@ pub fn create_engine_metrics(src: EngineMetricSources) -> EngineMetrics {
             move || one(s.recording.as_ref().map_or(0.0, |r| (r.limit_bytes)())),
         ));
     }
+    ok(registry.collected(
+        MetricType::Counter,
+        "engine_log_lines_dropped_total",
+        "Log lines dropped because stdout was not accepting output",
+        || vec![Sample::new(crate::log::dropped_total() as f64)],
+    ));
     // D1: no event-loop active/idle families.
     ok(registry.collected(
         MetricType::Counter,

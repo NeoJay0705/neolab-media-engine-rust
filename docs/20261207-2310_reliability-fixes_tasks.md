@@ -4,7 +4,7 @@ Design: `docs/20261207-2310_reliability-fixes_design.md`. Every task: implemente
 
 | Task | Req / design | Files (main) | Acceptance evidence | Status |
 |---|---|---|---|---|
-| T1 | R1.1 / D1 | `src/log.rs`, `src/main.rs`, `src/engine.rs`, `src/metrics/` | Stalled-stdout test (engine keeps serving, warning + metric after resume); exit flush test | TODO |
+| T1 | R1.1 / D1 | `src/log.rs`, `src/main.rs`, `src/engine.rs`, `src/metrics/` | Stalled-stdout test (engine keeps serving, warning + metric after resume); exit flush test | DONE |
 | T2 | R1.3 / D3 | `src/task.rs` (new), every `spawn_local` site, `src/engine.rs` | Panic-in-task test reaches the handler; source-scan test; no `spawn_local(` outside `src/task.rs` | TODO |
 | T3 | R1.9 / D9 | `src/engine.rs` | Shutdown with a never-reading peer exits within the budget | TODO |
 | T4 | R1.4, R1.5 / D4, D5 | `src/main.rs`, `src/rtmp/server.rs`, `src/http/server.rs`, `src/http/listener.rs`, `src/metrics/server.rs` | `/proc/<pid>/limits` raised; `ss -ltn` backlog 1024 (or somaxconn); rate-limit unit test | TODO |

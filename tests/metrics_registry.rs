@@ -207,6 +207,8 @@ fn engine_metric_set_names_types_and_labels_parsed_strictly() {
             "engine_recording_upload_failures_total:counter",
             "engine_recording_buffer_bytes:gauge",
             "engine_recording_buffer_limit_bytes:gauge",
+            // R1.1: Rust-only family, no counterpart in Node
+            "engine_log_lines_dropped_total:counter",
             // D1: engine_event_loop_active_seconds_total, engine_event_loop_idle_seconds_total dropped
             "engine_process_cpu_seconds_total:counter",
             "engine_memory_bytes:gauge",

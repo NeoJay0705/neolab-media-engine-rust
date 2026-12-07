@@ -10,7 +10,6 @@ use std::cell::{Cell, OnceCell};
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::process::exit;
 use std::rc::Rc;
 
 use serde_json::json;
@@ -27,7 +26,7 @@ use crate::evloop::{self, TimerId};
 use crate::hls::store::{HlsStore, StoreChange, StoreObserver, StoreOptions};
 use crate::http::server::{HttpMetrics, HttpServer, HttpServerOptions, create_http_server};
 use crate::identity::new_boot_id;
-use crate::log::{Logger, create_logger};
+use crate::log::{self, Logger, create_logger};
 use crate::media::pipeline::{PipelineDeps, create_media_pipeline};
 use crate::media::rendition::PipelineOutput;
 use crate::metadata::hub::{MetadataHub, MetadataHubOptions, MetadataStore};
@@ -210,10 +209,10 @@ impl Engine {
         self.probe.stop(); // main.ts:151
         tokio::task::spawn_local(async move {
             match self.shutdown_steps().await {
-                Ok(()) => exit(0),
+                Ok(()) => log::exit(0),
                 Err(e) => {
                     self.logger.error("shutdown failed", &[("error", json!(e))]);
-                    exit(1);
+                    log::exit(1);
                 }
             }
         });

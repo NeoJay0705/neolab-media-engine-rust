@@ -4,10 +4,17 @@
 //! `ts`, `level` and `msg` keep their first positions and always win over fields of the same name (the
 //! `Object.assign` rule of the Node code). Secret fields are dropped at any depth. Numbers use the JS form.
 //! The engine is single-threaded (design N1), so the sink and the clock are `Rc` closures.
+//!
+//! The default sink never blocks the engine thread (requirement R1.1, design D1): it pushes each line into a bounded
+//! process-wide queue ([`LogQueue`], 8 MiB of line bytes) that one writer thread drains to fd 1 in FIFO order. A line that
+//! does not fit is dropped and counted; once the queue is empty again the writer emits one `log lines dropped` warning.
 
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -41,20 +48,239 @@ pub type LogSink = Rc<dyn Fn(&str)>;
 /// Current time as milliseconds since the Unix epoch (the `Date` the Node code gets from `now()`).
 pub type Clock = Rc<dyn Fn() -> i64>;
 
-/// Synchronous write of the line to stdout (one `write` per line, flushed). A write error is ignored.
+/// Capacity of the process-wide log queue: line bytes waiting for the writer thread.
+pub const LOG_QUEUE_CAPACITY: usize = 8 * 1024 * 1024;
+
+/// Pause of the writer thread when fd 1 reports `WouldBlock` (a non-blocking pipe that is full).
+const WOULD_BLOCK_PAUSE: Duration = Duration::from_millis(2);
+
+/// How long [`exit`] waits for the queue.
+const EXIT_FLUSH: Duration = Duration::from_millis(1000);
+
+/// `min_level` value while the level is unknown: the drop warning is emitted.
+const LEVEL_UNKNOWN: u8 = u8::MAX;
+
+#[derive(Default)]
+struct QueueState {
+    lines: VecDeque<String>,
+    /// Bytes of `lines`.
+    bytes: usize,
+    /// The writer holds a line (or the drop warning) that is not completely written yet.
+    in_flight: bool,
+    /// Lines dropped since the last drop warning was taken by the writer.
+    unreported: u64,
+    closed: bool,
+}
+
+struct QueueShared {
+    capacity: usize,
+    state: Mutex<QueueState>,
+    /// Signalled to the writer: a line was pushed or the queue closed.
+    work: Condvar,
+    /// Signalled to [`LogQueue::flush`] callers: the writer finished a line.
+    idle: Condvar,
+    dropped_total: AtomicU64,
+    /// `LogLevel` as `u8`, or [`LEVEL_UNKNOWN`].
+    min_level: AtomicU8,
+}
+
+fn lock(m: &Mutex<QueueState>) -> MutexGuard<'_, QueueState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bounded FIFO of log lines served by one writer thread (started by [`LogQueue::with_writer`]).
+/// Dropping the queue stops the thread after it has written what is queued.
+pub struct LogQueue {
+    shared: Arc<QueueShared>,
+}
+
+impl LogQueue {
+    /// Queue of `capacity` line bytes whose writer thread writes to `writer`; `now` gives the drop warning's `ts`
+    /// (milliseconds since the epoch). A `WouldBlock` error of `writer` is retried after a short pause, other errors
+    /// end the line (it is lost, as a failed stdout write always was).
+    pub fn with_writer(
+        capacity: usize,
+        writer: impl Write + Send + 'static,
+        now: impl Fn() -> i64 + Send + 'static,
+    ) -> LogQueue {
+        let shared = Arc::new(QueueShared {
+            capacity,
+            state: Mutex::new(QueueState::default()),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+            dropped_total: AtomicU64::new(0),
+            min_level: AtomicU8::new(LEVEL_UNKNOWN),
+        });
+        let s = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("log-writer".to_string())
+            .spawn(move || writer_loop(&s, writer, &now));
+        // Without a thread nothing is ever written: lines fill the queue and are then dropped and counted.
+        drop(spawned);
+        LogQueue { shared }
+    }
+
+    /// Queues `line` (with its newline) or, when it does not fit, drops and counts it. Never waits for the writer.
+    pub fn push(&self, line: &str) {
+        let sh = &*self.shared;
+        let mut st = lock(&sh.state);
+        if st.bytes + line.len() > sh.capacity {
+            st.unreported += 1;
+            sh.dropped_total.fetch_add(1, Ordering::Relaxed);
+        } else {
+            st.bytes += line.len();
+            st.lines.push_back(line.to_string());
+        }
+        drop(st);
+        sh.work.notify_one();
+    }
+
+    /// Waits until the queue and the line in progress are written (and a pending drop warning is out), at most `timeout`.
+    /// `true`: everything is written.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let sh = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&sh.state);
+        loop {
+            if st.lines.is_empty() && !st.in_flight && st.unreported == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = sh
+                .idle
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Lines dropped since the start.
+    pub fn dropped_total(&self) -> u64 {
+        self.shared.dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// The configured minimum level: the drop warning is written only when it allows `warn`.
+    pub fn set_min_level(&self, level: LogLevel) {
+        self.shared.min_level.store(level as u8, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LogQueue {
+    fn drop(&mut self) {
+        lock(&self.shared.state).closed = true;
+        self.shared.work.notify_all();
+    }
+}
+
+fn writer_loop(sh: &QueueShared, mut w: impl Write, now: &dyn Fn() -> i64) {
+    loop {
+        let line = {
+            let mut st = lock(&sh.state);
+            loop {
+                if let Some(l) = st.lines.pop_front() {
+                    st.bytes -= l.len();
+                    st.in_flight = true;
+                    break l;
+                }
+                if st.unreported > 0 {
+                    let count = std::mem::take(&mut st.unreported);
+                    let min = sh.min_level.load(Ordering::Relaxed);
+                    if min == LEVEL_UNKNOWN || min <= LogLevel::Warn as u8 {
+                        st.in_flight = true;
+                        break format!(
+                            "{{\"ts\":\"{}\",\"level\":\"warn\",\"msg\":\"log lines dropped\",\"count\":{count}}}\n",
+                            iso_string(now())
+                        );
+                    }
+                    sh.idle.notify_all();
+                    continue;
+                }
+                if st.closed {
+                    return;
+                }
+                st = sh.work.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        write_line(&mut w, line.as_bytes());
+        lock(&sh.state).in_flight = false;
+        sh.idle.notify_all();
+    }
+}
+
+fn write_line(w: &mut impl Write, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        match w.write(buf) {
+            Ok(0) => return,
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(WOULD_BLOCK_PAUSE);
+            }
+            Err(_) => return,
+        }
+    }
+    let _ = w.flush();
+}
+
+/// Unbuffered fd 1 (`std::io::stdout` would add a line buffer and a lock that other users of it could hold).
+struct RawStdout;
+
+impl Write for RawStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // SAFETY: `buf` is a valid readable slice for `buf.len()` bytes.
+        let n = unsafe { libc::write(1, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+static STDOUT_QUEUE: OnceLock<LogQueue> = OnceLock::new();
+
+/// The process-wide queue to fd 1; its writer thread starts on first use.
+fn stdout_queue() -> &'static LogQueue {
+    STDOUT_QUEUE.get_or_init(|| LogQueue::with_writer(LOG_QUEUE_CAPACITY, RawStdout, now_ms))
+}
+
+/// Lines the stdout queue dropped since the start (`engine_log_lines_dropped_total`); 0 before the first line.
+pub fn dropped_total() -> u64 {
+    STDOUT_QUEUE.get().map_or(0, LogQueue::dropped_total)
+}
+
+/// Waits until every queued stdout line is written, at most `timeout`; `false` on timeout.
+pub fn flush(timeout: Duration) -> bool {
+    STDOUT_QUEUE.get().is_none_or(|q| q.flush(timeout))
+}
+
+/// `std::process::exit` after the queued log lines were written (waiting at most 1000 ms for a stalled reader).
+pub fn exit(code: i32) -> ! {
+    flush(EXIT_FLUSH);
+    std::process::exit(code)
+}
+
+/// Queues the line for the writer thread; never blocks. A write error is ignored.
 pub fn stdout_sink() -> LogSink {
-    Rc::new(|line: &str| {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(line.as_bytes());
-        let _ = out.flush();
-    })
+    Rc::new(|line: &str| stdout_queue().push(line))
+}
+
+fn now_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
 }
 
 pub fn system_clock() -> Clock {
-    Rc::new(|| match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as i64,
-        Err(e) => -(e.duration().as_millis() as i64),
-    })
+    Rc::new(now_ms)
 }
 
 /// Field names that must never reach a log line (secrets).
@@ -88,12 +314,12 @@ pub struct Logger {
 /// Secret fields are dropped at any depth. Lines below `level` are dropped.
 /// `None` for `sink`, `now`, `level` means the defaults of the Node code: stdout, the system clock, `debug`.
 pub fn create_logger(sink: Option<LogSink>, now: Option<Clock>, level: Option<LogLevel>) -> Logger {
-    Logger::make(
-        sink.unwrap_or_else(stdout_sink),
-        now.unwrap_or_else(system_clock),
-        level.unwrap_or(LogLevel::Debug),
-        Vec::new(),
-    )
+    let level = level.unwrap_or(LogLevel::Debug);
+    let sink = sink.unwrap_or_else(|| {
+        stdout_queue().set_min_level(level);
+        stdout_sink()
+    });
+    Logger::make(sink, now.unwrap_or_else(system_clock), level, Vec::new())
 }
 
 impl Logger {

@@ -17,7 +17,7 @@
 //!  - `transcode_only` / `recording_only`: one of the two optional sources present.
 //!
 //! D1 (requirements): the families `engine_event_loop_active_seconds_total` and `engine_event_loop_idle_seconds_total` are
-//! removed from the Node text (HELP, TYPE and samples), and the `engine_memory_bytes` samples other than `type="rss"`; the
+//! removed from the Node text (HELP, TYPE and samples), the Rust-only `engine_log_lines_dropped_total` (R1.1) from both texts, and the `engine_memory_bytes` samples other than `type="rss"`; the
 //! VALUES of `engine_memory_bytes{type="rss"}` and `engine_process_cpu_seconds_total` (process-dependent) are replaced by `X` on
 //! both sides (names, labels, HELP and TYPE are compared). Every other line, values included, must be equal.
 //!
@@ -375,6 +375,8 @@ fn normalize(text: &str) -> Vec<String> {
     let dropped = [
         "engine_event_loop_active_seconds_total",
         "engine_event_loop_idle_seconds_total",
+        // R1.1: Rust-only family (log queue drop counter)
+        "engine_log_lines_dropped_total",
     ];
     let mut out = vec![];
     for line in text.split('\n') {

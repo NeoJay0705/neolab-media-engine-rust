@@ -8,6 +8,7 @@ use std::process::exit;
 
 use neolab_media_engine::config::load_config;
 use neolab_media_engine::engine;
+use neolab_media_engine::log;
 
 fn config_path_from_argv(argv: &[String]) -> Option<&str> {
     let i = argv.iter().position(|a| a == "--config")?;
@@ -53,7 +54,7 @@ fn main() {
         // `run(config, path).catch(...)`: a failure prints `error: <message>` and exits 1.
         if let Err(e) = engine::run(config, path).await {
             stderr_line(&format!("error: {e}\n"));
-            exit(1);
+            log::exit(1);
         }
         // The listeners and the signal handlers keep the engine alive; `closing` exits the process.
         std::future::pending::<()>().await;
