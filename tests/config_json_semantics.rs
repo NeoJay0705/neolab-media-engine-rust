@@ -34,11 +34,13 @@ fn numbers_follow_json_parse_and_number_is_integer() {
     assert_eq!(load_patched("d", "\"port\": 1935", "\"port\": -0"), Ok(()));
     assert_eq!(
         load_patched("e", "\"idleTimeoutMs\": 10000", "\"idleTimeoutMs\": 1e999"),
-        Err("invalid config:\n  - rtmp.idleTimeoutMs: must be an integer >= 1".into())
+        Err("invalid config:\n  - rtmp.idleTimeoutMs: must be an integer 1..2147483647".into())
     );
+    // Intended difference from Node (requirement R1.10): Node accepts 1e21 (and makes it a 1 ms timer); the Rust port
+    // rejects a timer duration above 2147483647.
     assert_eq!(
         load_patched("f", "\"idleTimeoutMs\": 10000", "\"idleTimeoutMs\": 1e21"),
-        Ok(())
+        Err("invalid config:\n  - rtmp.idleTimeoutMs: must be an integer 1..2147483647".into())
     );
     assert_eq!(
         load_patched(
@@ -46,7 +48,9 @@ fn numbers_follow_json_parse_and_number_is_integer() {
             "\"maxSegmentDurationSec\": 12",
             "\"maxSegmentDurationSec\": 1e306"
         ),
-        Ok(())
+        // Intended difference from Node (requirement R1.10): the key is bounded because 3 * sec * 1000 ms is the
+        // default hold timeout (a timer).
+        Err("invalid config:\n  - hls.maxSegmentDurationSec: must be an integer 1..715827".into())
     );
 }
 

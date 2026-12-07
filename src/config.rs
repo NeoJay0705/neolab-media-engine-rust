@@ -271,6 +271,10 @@ static EMPTY: LazyLock<Obj> = LazyLock::new(Map::new);
 /// Node.js setTimeout turns larger delays into 1 ms.
 const MAX_TIMER_MS: f64 = 2147483647.0;
 
+/// `hls.maxSegmentDurationSec` upper bound: the default hold timeout is `3 * maxSegmentDurationSec * 1000` ms and is a
+/// timer, so that product must stay <= `MAX_TIMER_MS` (R1.10): floor(2147483647 / 3000).
+const MAX_SEGMENT_DURATION_SEC: f64 = 715827.0;
+
 /// `PREFIX_RE = /^[A-Za-z0-9._/-]+$/` (P10 design §2: no leading "/", no ".." and no "//" are checked separately).
 fn matches_prefix_re(s: &str) -> bool {
     !s.is_empty()
@@ -912,9 +916,9 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
     );
     let rtmp_host = p.str(r, "rtmp", "host", Some("0.0.0.0"));
     let rtmp_port = p.int(r, "rtmp", "port", 1935.0, 0.0, 65535.0);
-    let idle_timeout_ms = p.int_min(r, "rtmp", "idleTimeoutMs", 10000.0, 1.0);
-    let startup_timeout_ms = p.int_min(r, "rtmp", "startupTimeoutMs", 15000.0, 1.0);
-    let no_media_timeout_ms = p.int_min(r, "rtmp", "noMediaTimeoutMs", 10000.0, 1.0);
+    let idle_timeout_ms = p.int(r, "rtmp", "idleTimeoutMs", 10000.0, 1.0, MAX_TIMER_MS);
+    let startup_timeout_ms = p.int(r, "rtmp", "startupTimeoutMs", 15000.0, 1.0, MAX_TIMER_MS);
+    let no_media_timeout_ms = p.int(r, "rtmp", "noMediaTimeoutMs", 10000.0, 1.0, MAX_TIMER_MS);
     let stall_timeout_ms = p.int(r, "rtmp", "stallTimeoutMs", 5000.0, 1.0, MAX_TIMER_MS);
     let max_connection_duration_ms = p.int(
         r,
@@ -972,7 +976,7 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
     let hook = HookConfig {
         url: hook_url,
         secret: p.str(h, "hook", "secret", None),
-        timeout_ms: to_u64(p.int_min(h, "hook", "timeoutMs", 3000.0, 1.0)),
+        timeout_ms: to_u64(p.int(h, "hook", "timeoutMs", 3000.0, 1.0, MAX_TIMER_MS)),
         max_concurrent: to_u64(p.int_min(h, "hook", "maxConcurrent", 100.0, 1.0)),
     };
 
@@ -1011,7 +1015,14 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
     );
     let part_target_ms = p.int_min(l, "hls", "partTargetMs", 500.0, 1.0);
     let segment_target_ms = p.int_min(l, "hls", "segmentTargetMs", 2000.0, 1.0);
-    let max_segment_duration_sec = p.int_min(l, "hls", "maxSegmentDurationSec", 12.0, 1.0);
+    let max_segment_duration_sec = p.int(
+        l,
+        "hls",
+        "maxSegmentDurationSec",
+        12.0,
+        1.0,
+        MAX_SEGMENT_DURATION_SEC,
+    );
     if part_target_ms > segment_target_ms {
         p.problems
             .push("hls.partTargetMs: must be <= hls.segmentTargetMs".to_string());
@@ -1021,7 +1032,7 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
             .push("hls.maxSegmentDurationSec: must be >= hls.segmentTargetMs / 1000".to_string());
     }
     let hold_timeout_ms = if l.contains_key("holdTimeoutMs") {
-        Some(p.int_min(l, "hls", "holdTimeoutMs", 0.0, 1.0))
+        Some(p.int(l, "hls", "holdTimeoutMs", 0.0, 1.0, MAX_TIMER_MS))
     } else {
         None
     };
@@ -1031,7 +1042,7 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
         max_segment_duration_sec: to_u64(max_segment_duration_sec),
         extra_window_segments: to_u64(p.int_min(l, "hls", "extraWindowSegments", 0.0, 0.0)),
         hold_timeout_ms: hold_timeout_ms.map(to_u64),
-        retention_ms: to_u64(p.int_min(l, "hls", "retentionMs", 60000.0, 1.0)),
+        retention_ms: to_u64(p.int(l, "hls", "retentionMs", 60000.0, 1.0, MAX_TIMER_MS)),
     };
 
     // rtmp.timestampJumpMs (P6 design §2): the default needs hls.maxSegmentDurationSec
