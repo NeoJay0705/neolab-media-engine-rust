@@ -9,7 +9,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use super::close::{HttpCloseTarget, close_http_server};
@@ -67,13 +66,14 @@ impl PlainHttpServer {
 
     /// Binds `host:port`; resolves with the bound port (error: the bind error, e.g. EADDRINUSE).
     pub async fn listen(&self, host: &str, port: u16) -> io::Result<u16> {
-        let l = TcpListener::bind((host, port)).await?;
+        let l = crate::listen::bind_listener(host, port).await?;
         let bound = l.local_addr()?.port();
         self.inner.listening.set(true);
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let me = Rc::clone(&self.inner);
         crate::task::spawn(async move {
+            let mut error_log = crate::listen::AcceptErrorLog::new();
             loop {
                 tokio::select! {
                     biased;
@@ -85,8 +85,10 @@ impl PlainHttpServer {
                             evloop::run_callback(move || me.h1.serve_from(stream, crate::nodenet::peer_address(&peer)));
                         }
                         Err(e) => {
-                            let code = crate::netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
-                            me.logger.error(me.error_message, &[("error", json!(format!("accept {code}")))]);
+                            if let Some(count) = error_log.record(std::time::Instant::now()) {
+                                let code = crate::netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
+                                me.logger.error(me.error_message, &[("error", json!(format!("accept {code}"))), ("count", json!(count))]);
+                            }
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     },

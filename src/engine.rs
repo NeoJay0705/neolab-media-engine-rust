@@ -681,6 +681,17 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         })?;
     }
 
+    // Design §6.2. Steps 2..6 run once. R1.12 (design D12): registered before the first listener binds, so a signal sent
+    // after the first `listening` line always takes this path. `drain`, `rtmp`, `http`, `control` and `metadata` of
+    // `late` are all set above, so an early signal drains (no connections) and goes to `closing`.
+    for (kind, name) in [
+        (SignalKind::interrupt(), "SIGINT"),
+        (SignalKind::terminate(), "SIGTERM"),
+    ] {
+        let e = Rc::clone(&engine);
+        on_process_signal(kind, move || e.on_signal(name))?;
+    }
+
     let h = http
         .listen()
         .await
@@ -724,15 +735,6 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
             "rtmps listening",
             &[("host", json!(s.host)), ("port", json!(tls_port))],
         );
-    }
-
-    // Design §6.2. Steps 2..6 run once.
-    for (kind, name) in [
-        (SignalKind::interrupt(), "SIGINT"),
-        (SignalKind::terminate(), "SIGTERM"),
-    ] {
-        let e = Rc::clone(&engine);
-        on_process_signal(kind, move || e.on_signal(name))?;
     }
 
     events.start();

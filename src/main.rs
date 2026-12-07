@@ -22,6 +22,35 @@ fn stderr_line(text: &str) {
     let _ = e.flush();
 }
 
+/// R1.4 (design D4): raises the soft `RLIMIT_NOFILE` to the hard limit (Node does the same at start), so that many
+/// connections do not hit `EMFILE` at the shell default of 1024. Failures are ignored.
+///
+/// A hard limit of `RLIM_INFINITY` is not copied to the soft limit: an unlimited soft limit makes every loop over all
+/// descriptors (closing inherited fds in a child, for example) run to infinity-ish counts, and the kernel refuses values
+/// above `fs.nr_open` anyway. In that case the soft limit is raised to `UNLIMITED_HARD_TARGET` when it is lower, and left
+/// unchanged when it is already at or above that (or unlimited).
+fn raise_nofile_limit() {
+    const UNLIMITED_HARD_TARGET: libc::rlim_t = 1_048_576;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid, writable `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    let target = if lim.rlim_max == libc::RLIM_INFINITY {
+        UNLIMITED_HARD_TARGET
+    } else {
+        lim.rlim_max
+    };
+    if lim.rlim_cur != libc::RLIM_INFINITY && lim.rlim_cur < target {
+        lim.rlim_cur = target;
+        // SAFETY: `lim` is a valid `rlimit`; a failure leaves the limit unchanged and is ignored.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+    }
+}
+
 fn main() {
     // Node decodes argv as UTF-8 with replacement characters.
     let argv: Vec<String> = std::env::args_os()
@@ -39,6 +68,7 @@ fn main() {
             exit(1);
         }
     };
+    raise_nofile_limit();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

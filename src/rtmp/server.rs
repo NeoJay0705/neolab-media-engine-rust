@@ -612,6 +612,7 @@ impl Inner {
         let me = Rc::clone(self);
         let label = if secure { "rtmps" } else { "rtmp" };
         crate::task::spawn(async move {
+            let mut error_log = crate::listen::AcceptErrorLog::new();
             loop {
                 tokio::select! {
                     biased;
@@ -619,9 +620,11 @@ impl Inner {
                     r = listener.accept() => match r {
                         Ok((stream, addr)) => evloop::run_callback(|| me.accept(stream, addr, secure)),
                         Err(e) => {
-                            // Post-listen errors are logged instead of crashing the process.
-                            let code = netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
-                            me.logger.error(&format!("{label} server error"), &[("error", json!(format!("accept {code}")))]);
+                            // Post-listen errors are logged (rate limited) instead of crashing the process.
+                            if let Some(count) = error_log.record(std::time::Instant::now()) {
+                                let code = netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
+                                me.logger.error(&format!("{label} server error"), &[("error", json!(format!("accept {code}"))), ("count", json!(count))]);
+                            }
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                     },
@@ -729,7 +732,7 @@ impl RtmpServer {
     /// port in the Node error text (`node:src/rtmp/server.ts:241-279`, one `listenOn` per listener).
     pub async fn listen_labeled(&self) -> Result<Listening, (bool, io::Error)> {
         let cfg = &self.inner.config;
-        let l = TcpListener::bind((cfg.rtmp.host.as_str(), cfg.rtmp.port))
+        let l = crate::listen::bind_listener(cfg.rtmp.host.as_str(), cfg.rtmp.port)
             .await
             .map_err(|e| (false, e))?;
         let port = l.local_addr().map_err(|e| (false, e))?.port();
@@ -740,7 +743,7 @@ impl RtmpServer {
                 tls_port: None,
             });
         };
-        let l = TcpListener::bind((rtmps.host.as_str(), rtmps.port))
+        let l = crate::listen::bind_listener(rtmps.host.as_str(), rtmps.port)
             .await
             .map_err(|e| (true, e))?;
         let tls_port = l.local_addr().map_err(|e| (true, e))?.port();

@@ -648,6 +648,7 @@ impl Inner {
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let me = Rc::clone(self);
         crate::task::spawn(async move {
+            let mut error_log = crate::listen::AcceptErrorLog::new();
             loop {
                 tokio::select! {
                     biased;
@@ -655,9 +656,11 @@ impl Inner {
                     r = listener.accept() => match r {
                         Ok((stream, _)) => evloop::run_callback(|| me.accept(stream)),
                         Err(e) => {
-                            // Post-listen errors are logged instead of crashing the process.
-                            let code = crate::netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
-                            me.logger.error("http server error", &[("error", json!(format!("accept {code}")))]);
+                            // Post-listen errors are logged (rate limited) instead of crashing the process.
+                            if let Some(count) = error_log.record(std::time::Instant::now()) {
+                                let code = crate::netsock::io_error_code(&e).unwrap_or_else(|| e.to_string());
+                                me.logger.error("http server error", &[("error", json!(format!("accept {code}"))), ("count", json!(count))]);
+                            }
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                         }
                     },
@@ -710,7 +713,7 @@ impl HttpServer {
     /// Binds `config.http.host:port`; resolves with the bound port (error: the bind error, e.g. EADDRINUSE).
     pub async fn listen(&self) -> io::Result<Listening> {
         let cfg = &self.inner.config;
-        let l = TcpListener::bind((cfg.http.host.as_str(), cfg.http.port)).await?;
+        let l = crate::listen::bind_listener(cfg.http.host.as_str(), cfg.http.port).await?;
         let port = l.local_addr()?.port();
         self.inner.listening.set(true);
         self.inner.spawn_listener(l);
