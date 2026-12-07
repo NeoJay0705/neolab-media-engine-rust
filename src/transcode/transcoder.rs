@@ -356,52 +356,50 @@ fn js_size(c: &Option<VideoConfig>) -> String {
     }
 }
 
-/// The handlers of one run's session.
+/// The handlers of one run's session. `run` is weak: the run owns its session (`Run.session`) and the session owns these
+/// handlers, so a strong reference would be a cycle that keeps both alive after the run ended (R1.2). A call after the run
+/// is gone is ignored (the run was no longer current: the transcoder ignores those calls as well).
 struct Handlers {
     inner: Weak<Inner>,
-    run: Rc<Run>,
+    run: Weak<Run>,
+}
+
+impl Handlers {
+    fn with(&self, f: impl FnOnce(&Rc<Inner>, &Rc<Run>)) {
+        if let (Some(t), Some(run)) = (self.inner.upgrade(), self.run.upgrade()) {
+            f(&t, &run);
+        }
+    }
 }
 
 impl SessionHandlers for Handlers {
     fn config(&self, i: usize, config: &VideoConfig) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_output_config(&self.run, i, config.clone());
-        }
+        self.with(|t, run| t.on_output_config(run, i, config.clone()));
     }
     fn video(&self, i: usize, frame: OutputVideoFrame) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_output_frame(&self.run, i, frame);
-        }
+        self.with(|t, run| t.on_output_frame(run, i, frame));
     }
     fn audio_config(&self, _i: usize, config: &AacConfig) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_aac_config(&self.run, config.clone());
-        }
+        self.with(|t, run| t.on_aac_config(run, config.clone()));
     }
     fn audio(&self, _i: usize, frame: OutputAudioFrame) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_aac_frame(&self.run, frame);
-        }
+        self.with(|t, run| t.on_aac_frame(run, frame));
     }
     fn eof(&self, i: usize) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_eof(&self.run, i);
-        }
+        self.with(|t, run| t.on_eof(run, i));
     }
     fn failed(&self, failure: super::session::SessionFailure, stderr_tail: Vec<String>) {
-        if let Some(t) = self.inner.upgrade() {
+        self.with(|t, run| {
             t.on_failed(
-                Some(Rc::clone(&self.run)),
+                Some(Rc::clone(run)),
                 failure.kind.as_str(),
                 &failure.detail,
                 &stderr_tail,
             );
-        }
+        });
     }
     fn done(&self) {
-        if let Some(t) = self.inner.upgrade() {
-            t.on_done(&self.run);
-        }
+        self.with(|t, run| t.on_done(run));
     }
 }
 
@@ -897,7 +895,7 @@ impl Inner {
         });
         let handlers: Rc<dyn SessionHandlers> = Rc::new(Handlers {
             inner: self.weak.clone(),
-            run: Rc::clone(&run),
+            run: Rc::downgrade(&run),
         });
         let mut outputs: Vec<SessionOutputSpec> = built
             .video_outputs

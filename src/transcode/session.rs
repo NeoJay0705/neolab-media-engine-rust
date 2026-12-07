@@ -202,6 +202,22 @@ fn move_above(fd: OwnedFd, min: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(n) })
 }
 
+/// R1.8, for a `pre_exec` closure: `prctl(PR_SET_PDEATHSIG, SIGKILL)` so the child dies with its parent, and an error (the spawn
+/// fails) when the parent is already gone (`getppid` differs from `parent_pid`, read before the fork): the signal is only
+/// sent for a parent that dies after the `prctl`. Only async-signal-safe calls.
+pub(crate) fn die_with_parent(parent_pid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: plain prctl / getppid calls without pointers.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::getppid() != parent_pid {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
+
 /// Starts `path args...` with the PD2 stdio: fd 0 stdin socket, fd 1 `/dev/null`, fd 2 stderr socket, fds 3.. the output sockets.
 /// The parent ends are non-blocking, the child ends blocking; the parent's copies of the child ends are closed when this returns.
 fn spawn_child(
@@ -244,10 +260,13 @@ fn spawn_child(
             cmd.env(k, v);
         }
     }
-    // SAFETY: the closure runs between fork and exec and only calls `dup2` (async-signal-safe) on a captured slice; the error
-    // is an OS error code (no allocation).
+    // R1.8: the child dies with the engine; the parent's pid is read before the fork (see `die_with_parent`).
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: the closure runs between fork and exec and only calls `prctl`, `getppid` and `dup2` (async-signal-safe) on a
+    // captured slice; the error is an OS error code (no allocation).
     unsafe {
         cmd.pre_exec(move || {
+            die_with_parent(parent_pid)?;
             for &(src, dst) in &mapping {
                 if libc::dup2(src, dst) < 0 {
                     return Err(io::Error::last_os_error());

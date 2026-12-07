@@ -185,6 +185,12 @@ fn spawn_probe(path: &str, args: &[&str]) -> std::io::Result<(tokio::process::Ch
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(OwnedFd::from(child_end)));
+    // R1.8: the probe child dies with the engine (the parent's pid is read before the fork).
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: the closure only calls async-signal-safe functions (`prctl`, `getppid`) and builds an OS error code.
+    unsafe {
+        cmd.pre_exec(move || super::session::die_with_parent(parent_pid));
+    }
     let spawned = cmd.spawn();
     drop(cmd); // closes the parent's copy of the child end, also when the spawn failed
     let child = spawned?;
