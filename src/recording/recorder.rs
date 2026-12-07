@@ -5,7 +5,7 @@
 //!  - `Rc<Recorder>` with `RefCell` state. Items, connections and init records sit in maps keyed by an id that grows with
 //!    creation; every iteration is in creation order (Node `Set` / `Map` insertion order). A `RefCell` borrow is never held
 //!    across a callback (`notify`, `onDropped`, `onUploadFailure`, the logger, the object store, the store).
-//!  - Each upload attempt calls `ObjectStore::put` synchronously (as Node does) and awaits the future in a `spawn_local`
+//!  - Each upload attempt calls `ObjectStore::put` synchronously (as Node does) and awaits the future in a `task::spawn`
 //!    task; the result is handled inside `evloop::run_callback` (a promise continuation, design P3). Releasing an item only
 //!    aborts its `AbortSignal`; it does not cancel the task.
 //!  - The index tick, the request timeout, the back-off and the close deadline are `evloop` timers. One injectable `now`
@@ -808,7 +808,7 @@ impl Recorder {
             },
         );
         let w = self.me.clone();
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             let r = fut.await;
             // The settle of the promise is a continuation: a top-level callback with its microtasks (design P3).
             evloop::run_callback(move || {

@@ -73,7 +73,7 @@ impl PlainHttpServer {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let me = Rc::clone(&self.inner);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             loop {
                 tokio::select! {
                     biased;

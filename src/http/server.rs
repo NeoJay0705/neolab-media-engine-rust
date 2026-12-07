@@ -596,7 +596,7 @@ impl Inner {
         let acceptor = TlsAcceptor::from(ctx);
         let timer: Rc<Cell<Option<evloop::TimerId>>> = Rc::new(Cell::new(None));
         let (me, timer_task) = (Rc::clone(self), Rc::clone(&timer));
-        let task = tokio::task::spawn_local(async move {
+        let task = crate::task::spawn(async move {
             let res = acceptor.accept(raw).await;
             evloop::run_callback(|| {
                 if let Some(t) = timer_task.take() {
@@ -647,7 +647,7 @@ impl Inner {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let me = Rc::clone(self);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             loop {
                 tokio::select! {
                     biased;

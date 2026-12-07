@@ -862,7 +862,7 @@ impl RtmpConnection {
         };
         let signal = self.hook_abort.clone();
         let conn = self.rc();
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             let r = call_hook(&cfg, &req, Some(&signal)).await;
             evloop::run_callback(|| {
                 conn.release_hook();

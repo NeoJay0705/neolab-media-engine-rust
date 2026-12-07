@@ -20,7 +20,7 @@
 //! - `set_immediate` callbacks run after the due timers of the current pass (Node: check phase after the timers phase),
 //!   each followed by a microtask drain; one queued by an immediate runs in the next pass.
 //!
-//! The scheduler is thread-local state plus one driver task (`spawn_local`), started by the first call. All functions must
+//! The scheduler is thread-local state plus one driver task (`task::spawn`), started by the first call. All functions must
 //! be called on the engine thread inside a tokio runtime with a `LocalSet`. When the `LocalSet` is dropped the driver is
 //! dropped and the scheduler state (pending timers, microtasks, immediates) is discarded, so a new runtime on the same
 //! thread starts clean. Time comes from `tokio::time`, so tests can use `start_paused`.
@@ -142,7 +142,7 @@ fn ensure_driver() {
     });
     let notify = WAKE.with(Rc::clone);
     // The guard travels inside the future, so it is dropped even when the future is never polled.
-    tokio::task::spawn_local(driver(notify, DriverGuard));
+    crate::task::spawn(driver(notify, DriverGuard));
     with(|s| s.driver_alive = true);
 }
 
@@ -452,7 +452,7 @@ impl AbortSignal {
     pub fn timeout(ms: u64) -> AbortSignal {
         let s = AbortSignal::new();
         let weak = Rc::downgrade(&s.inner);
-        let task = tokio::task::spawn_local(async move {
+        let task = crate::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             if let Some(inner) = weak.upgrade() {
                 let s = AbortSignal { inner };

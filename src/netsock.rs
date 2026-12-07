@@ -131,7 +131,7 @@ impl Socket {
             destroyed: Cell::new(false),
             close_emitted: Cell::new(false),
         });
-        tokio::task::spawn_local(io_task(Rc::clone(&s)));
+        crate::task::spawn(io_task(Rc::clone(&s)));
         s
     }
 

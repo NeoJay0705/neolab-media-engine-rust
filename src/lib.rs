@@ -22,5 +22,6 @@ pub mod nodenet;
 pub mod recording;
 pub mod reload;
 pub mod rtmp;
+pub mod task;
 pub mod tls;
 pub mod transcode;

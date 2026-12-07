@@ -246,7 +246,7 @@ pub fn default_probe_runner(ffmpeg_path: &str, args: &[&str], timeout_ms: u64) -
         },
     )));
     let path = ffmpeg_path.to_string();
-    tokio::task::spawn_local(async move {
+    crate::task::spawn(async move {
         let mut child = child;
         let mut tail: Vec<u16> = Vec::new();
         let mut status: Option<ExitStatus> = None;
@@ -464,7 +464,7 @@ impl ProbeInner {
             PROBE_TIMEOUT_MS,
         );
         let me = Rc::clone(me);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             let o = match fut.await {
                 Ok(o) => o,
                 Err(message) => ProbeOutcome::failed(message), // a runner that throws counts as a failed probe

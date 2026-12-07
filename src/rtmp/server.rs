@@ -381,7 +381,7 @@ impl Inner {
         let phase = Rc::new(Phase::default());
         let me = Rc::clone(self);
         let (phase_task, remote_task) = (Rc::clone(&phase), remote.clone());
-        let task = tokio::task::spawn_local(async move {
+        let task = crate::task::spawn(async move {
             let mut raw = raw;
             let mut parser = ProxyParser::new();
             let mut buf = vec![0u8; READ_SIZE];
@@ -519,7 +519,7 @@ impl Inner {
         let phase = Rc::new(Phase::default());
         let me = Rc::clone(self);
         let (phase_task, remote_task) = (Rc::clone(&phase), remote.clone());
-        let task = tokio::task::spawn_local(async move {
+        let task = crate::task::spawn(async move {
             let res = acceptor.accept(stream).await;
             evloop::run_callback(|| {
                 if !phase_task.finish() {
@@ -611,7 +611,7 @@ impl Inner {
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
         let me = Rc::clone(self);
         let label = if secure { "rtmps" } else { "rtmp" };
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             loop {
                 tokio::select! {
                     biased;

@@ -207,7 +207,7 @@ impl Engine {
     fn closing(self: Rc<Self>) {
         self.logger.info("engine stopping", &[]);
         self.probe.stop(); // main.ts:151
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             match self.shutdown_steps().await {
                 Ok(()) => log::exit(0),
                 Err(e) => {
@@ -301,7 +301,7 @@ fn listen_error_text(e: &io::Error, host: &str, port: u16) -> String {
 /// `process.on(signal, ...)`: the handler runs as a top-level callback (microtasks drain after it).
 fn on_process_signal(kind: SignalKind, handler: impl Fn() + 'static) -> Result<(), String> {
     let mut s = signal(kind).map_err(|e| e.to_string())?;
-    tokio::task::spawn_local(async move {
+    crate::task::spawn(async move {
         while s.recv().await.is_some() {
             evloop::run_callback(&handler);
         }
@@ -355,6 +355,20 @@ fn make_sink_factory(
 pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
     let config = Rc::new(config);
     let logger = create_logger(None, None, Some(config.log.level));
+    // R1.3: a panic that escapes any engine task ends the process (the task wrapper calls this handler).
+    crate::task::set_uncaught_handler({
+        let logger = logger.clone();
+        move |msg| {
+            logger.error("uncaught error", &[("error", json!(msg))]);
+            {
+                use std::io::Write;
+                let mut e = io::stderr().lock();
+                let _ = e.write_all(format!("error: uncaught error: {msg}\n").as_bytes());
+                let _ = e.flush();
+            }
+            log::exit(1);
+        }
+    });
     let boot_id = new_boot_id();
     logger.info(
         "engine starting",

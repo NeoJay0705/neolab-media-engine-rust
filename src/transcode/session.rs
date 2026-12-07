@@ -319,7 +319,7 @@ impl StdinPipe {
             wake: Notify::new(),
             on_error,
         });
-        tokio::task::spawn_local(Rc::clone(&p).pump());
+        crate::task::spawn(Rc::clone(&p).pump());
         p
     }
 
@@ -916,7 +916,7 @@ impl Inner {
         *self.sockets.borrow_mut() = sockets;
         // The task owns the child until `wait` returned (it is reaped also after `close()` / `fail()`).
         let me = Rc::clone(self);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             let mut child = child;
             let status = child.wait().await;
             evloop::run_callback(|| me.on_exit(status));

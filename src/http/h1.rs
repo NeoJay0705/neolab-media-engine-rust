@@ -1284,7 +1284,7 @@ impl H1Server {
         let w = Rc::downgrade(&srv);
         let interval = Duration::from_millis(srv.opts.check_interval_ms);
         let first = interval + Duration::from_millis(CHECK_DRIFT_MS);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             let mut at = Instant::now() + first;
             loop {
                 tokio::time::sleep_until(at).await;
@@ -1373,7 +1373,7 @@ impl H1Server {
         });
         self.conns.borrow_mut().insert(id, Rc::clone(&conn));
         let srv = Rc::clone(self);
-        tokio::task::spawn_local(async move {
+        crate::task::spawn(async move {
             run_conn(&srv, &conn, io).await;
             let mut c = srv.conns.borrow_mut();
             c.remove(&id);

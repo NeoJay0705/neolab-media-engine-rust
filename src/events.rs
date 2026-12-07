@@ -203,7 +203,7 @@ impl EventSender {
             st.started = true;
         }
         let inner = Rc::clone(&self.inner);
-        tokio::task::spawn_local(async move { inner.run().await });
+        crate::task::spawn(async move { inner.run().await });
     }
 
     /// Best-effort delivery of what is queued, bounded by `timeout_ms`; then the sender stops for good.
