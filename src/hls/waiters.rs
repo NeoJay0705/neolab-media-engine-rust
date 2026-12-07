@@ -6,6 +6,7 @@
 //! P3: the hold timeout is `evloop::set_timeout_oneshot` (`setTimeout`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
 use super::store::{HlsStore, RenditionState};
@@ -71,7 +72,6 @@ pub fn part_check(msn: u64, index: u32) -> Check {
 }
 
 struct Waiter {
-    id: u64,
     connection_id: String,
     rendition: String,
     check: Check,
@@ -90,10 +90,39 @@ impl Held {
     }
 }
 
+/// Held requests: `by_id` in registration order (ids grow monotonically) and `by_connection` indexing the ids of each
+/// connection (empty sets are dropped). Both are always changed together, through `insert` / `remove`.
+#[derive(Default)]
+struct HeldSet {
+    by_id: BTreeMap<u64, Waiter>,
+    by_connection: HashMap<String, BTreeSet<u64>>,
+}
+
+impl HeldSet {
+    fn insert(&mut self, id: u64, w: Waiter) {
+        self.by_connection
+            .entry(w.connection_id.clone())
+            .or_default()
+            .insert(id);
+        self.by_id.insert(id, w);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Waiter> {
+        let w = self.by_id.remove(&id)?;
+        if let Some(set) = self.by_connection.get_mut(&w.connection_id) {
+            set.remove(&id);
+            if set.is_empty() {
+                self.by_connection.remove(&w.connection_id);
+            }
+        }
+        Some(w)
+    }
+}
+
 pub struct Waiters {
     store: HlsStore,
     hold_timeout_ms: u64,
-    held: RefCell<Vec<Waiter>>,
+    held: RefCell<HeldSet>,
     next_id: Cell<u64>,
     unsubscribe: Box<dyn Fn()>,
 }
@@ -110,7 +139,7 @@ impl Waiters {
             Waiters {
                 store: store.clone(),
                 hold_timeout_ms,
-                held: RefCell::new(Vec::new()),
+                held: RefCell::new(HeldSet::default()),
                 next_id: Cell::new(0),
                 unsubscribe,
             }
@@ -119,7 +148,7 @@ impl Waiters {
 
     /// Number of requests currently held.
     pub fn size(&self) -> usize {
-        self.held.borrow().len()
+        self.held.borrow().by_id.len()
     }
 
     /// Holds a request until `check` stops saying "wait", the hold timeout fires or `cancel()` is called.
@@ -138,24 +167,23 @@ impl Waiters {
                 me.finish(id, Outcome::Timeout);
             }
         });
-        self.held.borrow_mut().push(Waiter {
+        self.held.borrow_mut().insert(
             id,
-            connection_id: connection_id.to_string(),
-            rendition: rendition.to_string(),
-            check,
-            settle: Box::new(settle),
-            timer,
-        });
+            Waiter {
+                connection_id: connection_id.to_string(),
+                rendition: rendition.to_string(),
+                check,
+                settle: Box::new(settle),
+                timer,
+            },
+        );
         let w = Rc::downgrade(self);
         Held {
             cancel: Box::new(move || {
                 let Some(me) = w.upgrade() else {
                     return;
                 };
-                let removed = {
-                    let mut h = me.held.borrow_mut();
-                    h.iter().position(|x| x.id == id).map(|p| h.remove(p))
-                };
+                let removed = me.held.borrow_mut().remove(id);
                 if let Some(wt) = removed {
                     evloop::clear_timeout(wt.timer);
                 }
@@ -166,26 +194,25 @@ impl Waiters {
     /// Releases everything (shutdown).
     pub fn close(&self) {
         (self.unsubscribe)();
-        let ids: Vec<u64> = self.held.borrow().iter().map(|w| w.id).collect();
+        let ids: Vec<u64> = self.held.borrow().by_id.keys().copied().collect();
         for id in ids {
             self.finish(id, Outcome::Gone);
         }
     }
 
     fn evaluate(&self, connection_id: &str) {
-        // `[...this.held]`: the waiters held now; each is checked (and finished) in registration order.
-        let snapshot: Vec<(u64, String, Check)> = self
-            .held
-            .borrow()
-            .iter()
-            .filter(|w| w.connection_id == connection_id)
-            .map(|w| (w.id, w.rendition.clone(), Rc::clone(&w.check)))
-            .collect();
-        for (id, rendition, check) in snapshot {
-            // A waiter finished by an earlier settle of this pass is no longer held: not checked (it is gone from the set).
-            if !self.held.borrow().iter().any(|w| w.id == id) {
-                continue;
-            }
+        // The ids held now for this connection; each is checked (and finished) in registration order. A waiter
+        // registered during this pass is not in the snapshot.
+        let ids: Vec<u64> = match self.held.borrow().by_connection.get(connection_id) {
+            Some(set) => set.iter().copied().collect(),
+            None => return,
+        };
+        for id in ids {
+            // A waiter finished by an earlier settle of this pass is no longer held: not checked.
+            let (rendition, check) = match self.held.borrow().by_id.get(&id) {
+                Some(w) => (w.rendition.clone(), Rc::clone(&w.check)),
+                None => continue,
+            };
             let state = self.store.get_rendition(connection_id, &rendition);
             let v = check(state.as_deref());
             if v != Verdict::Wait {
@@ -202,10 +229,7 @@ impl Waiters {
     }
 
     fn finish(&self, id: u64, o: Outcome) {
-        let removed = {
-            let mut h = self.held.borrow_mut();
-            h.iter().position(|x| x.id == id).map(|p| h.remove(p))
-        };
+        let removed = self.held.borrow_mut().remove(id);
         let Some(w) = removed else {
             return;
         };
