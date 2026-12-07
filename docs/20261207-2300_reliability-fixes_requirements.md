@@ -28,6 +28,7 @@ An item of the review is in R1 when it has no user-facing trade-off or cost deci
 | R1.8 | B-9 | FFmpeg children (sessions and probes) never outlive the engine process | a |
 | R1.9 | B-10 | Once shutdown starts, the process exits within the documented budget even when peers stop reading; if the budget is exceeded it logs an `error` line and exits with a non-zero code | a |
 | R1.10 | C-9 | Every config key that sets a timer duration in ms accepts at most 2147483647; a larger value fails the config check (start and reload) instead of becoming 1 ms | c |
+| R1.12 | found in T3 | SIGINT and SIGTERM handlers are installed before the first `listening` log line, so a signal sent by a supervisor that waited for that line always takes the graceful path (today a SIGTERM right after `rtmp listening` can kill the process with the default action; same race in Node) | a |
 | R1.11 | — | `docs/operations.md` and the design notes describe R1.1, R1.3, R1.4, R1.8, R1.9 and R1.10 for operators | — |
 
 Out of R1 (later requirements, need user decisions): memory (review D-2), documentation-only items (D-3), transcoding infrastructure (I-4..I-7, C-6), admission/metrics semantics and HTTP write timeout (B-7, C-5, C-7, C-8), performance (B-11, B-12), verification (D-5), measurements (D-6).
@@ -43,5 +44,6 @@ Out of R1 (later requirements, need user decisions): memory (review D-2), docume
 - R1.7: tests that a wall-clock step does not change the affected durations (injected monotonic clock).
 - R1.8: a test: kill the engine with SIGKILL while a session runs; the FFmpeg child is gone shortly after.
 - R1.9: a test that a shutdown with a peer that never reads still exits within the budget.
+- R1.12: a process test that sends SIGTERM immediately after reading the first `listening` line exits 0 in repeated runs.
 - R1.10: config tests for each key at 2147483647 (accepted) and 2147483648 (rejected).
 - All: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the Node black-box process tests of CI against the release binary pass.
