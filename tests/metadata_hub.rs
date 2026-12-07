@@ -467,7 +467,7 @@ fn setup(n: u64, t: u64) -> Rig {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "n".into(),
@@ -476,6 +476,7 @@ fn setup(n: u64, t: u64) -> Rig {
         store: Rc::new(store.clone()),
         logger,
         backlog_threshold_bytes: None,
+        mono: None,
     })
     .unwrap();
     store.set_observer(Rc::new(hub.clone())).unwrap();
@@ -817,7 +818,7 @@ async fn backlog_threshold_bytes_below_64_kib_is_rejected() {
         let store = HlsStore::new(StoreOptions {
             hls: helpers::media::hls(),
             logger: None,
-            now: None,
+            mono: None,
         });
         let mk = |b: u64| {
             MetadataHub::new(MetadataHubOptions {
@@ -827,6 +828,7 @@ async fn backlog_threshold_bytes_below_64_kib_is_rejected() {
                 store: Rc::new(store.clone()),
                 logger: create_logger(Some(Rc::new(|_: &str| {})), None, None),
                 backlog_threshold_bytes: Some(b),
+                mono: None,
             })
         };
         assert_eq!(

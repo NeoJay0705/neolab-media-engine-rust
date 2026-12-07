@@ -630,7 +630,7 @@ async fn every_live_playlist_has_exactly_one_preload_hint_and_no_segment_tags_wi
         let store = HlsStore::new(StoreOptions {
             hls: hls(),
             logger: None,
-            now: Some(Rc::new(|| NOW)),
+            mono: Some(Rc::new(|| NOW)),
         });
         let out = store.output("c1", "s1");
         let rec = recorder();

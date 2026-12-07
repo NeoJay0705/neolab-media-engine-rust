@@ -127,7 +127,7 @@ pub fn create_transcode_runtime(
             create_ffmpeg_transcoder_factory(TranscoderDeps {
                 probe: Rc::new(probe.clone()),
                 hooks: opts.hooks.clone(),
-                now: None,
+                mono: None,
                 start_session: None,
             })
         }

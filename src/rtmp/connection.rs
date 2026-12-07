@@ -31,7 +31,7 @@ use crate::admission::hook::{HookDenyDetail, HookRequest, HookResult, call_hook}
 use crate::config::{Config, HookConfig, TranscodeEncoder};
 use crate::evloop::{self, AbortSignal, TimerId};
 use crate::identity::new_connection_id;
-use crate::log::{LogLevel, Logger};
+use crate::log::{Clock, LogLevel, Logger, MonoClock};
 use crate::netsock::{Socket, SocketListener};
 use crate::transcode::capacity::{TranscodeCapacity, TranscodeLease};
 use crate::transcode::types::IngestTranscode;
@@ -129,6 +129,10 @@ pub struct ConnectionDeps {
     pub on_ingest_bytes: Option<Rc<dyn Fn(usize)>>,
     /// Removes it again; called synchronously inside the logical close, before the observer's `closed`.
     pub unregister: Rc<dyn Fn(&str)>,
+    /// Wall clock for the snapshot timestamps `startedAt` / `lastMediaAt` (`Date.now()`).
+    pub now: Clock,
+    /// Monotonic clock for durations (`durationMs`, R1.7); never compared with `now`.
+    pub mono: MonoClock,
 }
 
 /// `errMessage(e)` of a caught panic payload.
@@ -148,11 +152,6 @@ fn performance_now() -> f64 {
         static ORIGIN: tokio::time::Instant = tokio::time::Instant::now();
     }
     ORIGIN.with(|o| o.elapsed().as_secs_f64() * 1000.0)
-}
-
-/// `Date.now()`.
-fn date_now() -> i64 {
-    (crate::log::system_clock())()
 }
 
 fn amf_str(s: &str) -> Amf0Value {
@@ -198,7 +197,10 @@ pub struct RtmpConnection {
     admitted: Cell<bool>,
     is_ready: Cell<bool>,
     stalled: Cell<bool>,
+    /// Wall-clock timestamp (snapshot `startedAt`); never used for a duration.
     started_at: Cell<i64>,
+    /// `mono` at `started_at` (R1.7): the connection's `durationMs` is `mono() - started_mono`.
+    started_mono: Cell<i64>,
     last_media_at: Cell<Option<i64>>,
     registered: Cell<bool>,
 
@@ -301,6 +303,7 @@ impl RtmpConnection {
                 is_ready: Cell::new(false),
                 stalled: Cell::new(false),
                 started_at: Cell::new(0),
+                started_mono: Cell::new(0),
                 last_media_at: Cell::new(None),
                 registered: Cell::new(false),
                 sink: RefCell::new(None),
@@ -568,7 +571,7 @@ impl RtmpConnection {
                 if let Some(t) = self.no_media_timer.get() {
                     evloop::refresh_timeout(t);
                 }
-                self.last_media_at.set(Some(date_now()));
+                self.last_media_at.set(Some((self.deps.now)()));
                 if msg.type_id == MSG_AUDIO {
                     sink.on_audio(msg.timestamp, p.clone())?;
                 } else {
@@ -813,7 +816,8 @@ impl RtmpConnection {
     fn start_admission(&self, stream_key: &str) {
         let connection_id = new_connection_id();
         *self.connection_id.borrow_mut() = Some(connection_id.clone());
-        self.started_at.set(date_now());
+        self.started_at.set((self.deps.now)());
+        self.started_mono.set((self.deps.mono)());
         let app = self.app.borrow().clone().unwrap_or_default();
         clear_timer(&self.idle_timer);
         // Pre-hook checks (P5 design D2): draining, then maximum streams, then hook concurrency.
@@ -1197,7 +1201,10 @@ impl RtmpConnection {
                     f.push(("detail", json!(d)));
                 }
                 f.push(("remoteAddress", json!(self.remote_address)));
-                f.push(("durationMs", json!(date_now() - self.started_at.get())));
+                f.push((
+                    "durationMs",
+                    json!((self.deps.mono)() - self.started_mono.get()),
+                ));
                 f.extend(self.log_extra.borrow().iter().cloned());
                 let level = if matches!(
                     reason,

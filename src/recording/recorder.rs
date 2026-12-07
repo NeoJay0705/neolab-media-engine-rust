@@ -8,8 +8,8 @@
 //!  - Each upload attempt calls `ObjectStore::put` synchronously (as Node does) and awaits the future in a `task::spawn`
 //!    task; the result is handled inside `evloop::run_callback` (a promise continuation, design P3). Releasing an item only
 //!    aborts its `AbortSignal`; it does not cancel the task.
-//!  - The index tick, the request timeout, the back-off and the close deadline are `evloop` timers. One injectable `now`
-//!    serves both `Date.now()` reads (first attempt and retry limit).
+//!  - The index tick, the request timeout, the back-off and the close deadline are `evloop` timers. One injectable monotonic
+//!    clock (`mono`, R1.7) serves both reads of the retry limit (first attempt and check); it is never a wall-clock value.
 //!  - Timer and attempt callbacks hold a `Weak<Recorder>` and ids, never an `Rc` of an item or a connection.
 //!  - The index body is the `JSON.stringify` of the Node object (key order as Node, numbers through `jsfmt`).
 //!  - `ObjectStore::put` cannot throw synchronously (it returns a future), so the Node `catch (e) { finish(e, true) }` around
@@ -30,7 +30,7 @@ use crate::config::RecordingConfig;
 use crate::evloop::{self, AbortSignal, TimerId};
 use crate::hls::store::{HlsStore, RenditionState, StoreChange, StoreObserver};
 use crate::jsfmt::json_stringify;
-use crate::log::{Clock, Logger, system_clock};
+use crate::log::{Logger, MonoClock, mono_clock};
 use crate::metadata::messages::{RecordingMessage, base_of, rendition_base_of};
 
 use super::storage::{ObjectStore, PutOptions};
@@ -64,8 +64,8 @@ pub struct RecorderOptions {
     /// Each failed upload attempt (media and index).
     pub on_upload_failure: Option<Rc<dyn Fn()>>,
     pub logger: Option<Logger>,
-    /// `Date.now`; default: the system clock.
-    pub now: Option<Clock>,
+    /// Monotonic milliseconds for the retry limit (R1.7); default: [`mono_clock`]. Differences only.
+    pub mono: Option<MonoClock>,
 }
 
 /// P10 D4.
@@ -252,7 +252,7 @@ pub struct HeldCounts {
 
 pub struct Recorder {
     o: RecorderOptions,
-    now: Clock,
+    mono: MonoClock,
     me: Weak<Recorder>,
     st: RefCell<State>,
 }
@@ -287,10 +287,10 @@ impl StoreObserver for Recorder {
 
 impl Recorder {
     pub fn new(mut o: RecorderOptions) -> Rc<Recorder> {
-        let now = o.now.take().unwrap_or_else(system_clock);
+        let mono = o.mono.take().unwrap_or_else(mono_clock);
         Rc::new_cyclic(|me| Recorder {
             o,
-            now,
+            mono,
             me: me.clone(),
             st: RefCell::new(State {
                 conns: BTreeMap::new(),
@@ -762,7 +762,7 @@ impl Recorder {
     }
 
     fn attempt(&self, id: u64) {
-        let now = (self.now)();
+        let now = (self.mono)();
         let ac = AbortSignal::new();
         let finished = Rc::new(Cell::new(false));
         let (token, key, body, content_type) = {
@@ -866,7 +866,7 @@ impl Recorder {
             // a metric callback must not break the queue
             let _ = catch_unwind(AssertUnwindSafe(|| f()));
         }
-        let now = (self.now)();
+        let now = (self.mono)();
         let limit = first_at + self.o.recording.retry_timeout_ms as i64;
         self.warn(
             "recording: upload failed",

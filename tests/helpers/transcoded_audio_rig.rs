@@ -123,7 +123,7 @@ impl PipeRig {
                     Rc::new(move || r.set(r.get() + 1))
                 },
             }),
-            now: Some({
+            mono: Some({
                 let t = Rc::clone(&t);
                 Rc::new(move || t.get())
             }),

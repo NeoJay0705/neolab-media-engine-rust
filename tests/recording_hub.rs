@@ -41,7 +41,7 @@ fn setup() -> (HlsStore, MetadataHub) {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
-        now: Some(paused_clock()),
+        mono: Some(paused_clock()),
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "n".into(),
@@ -50,6 +50,7 @@ fn setup() -> (HlsStore, MetadataHub) {
         store: Rc::new(store.clone()),
         logger,
         backlog_threshold_bytes: Some(THRESHOLD),
+        mono: None,
     })
     .unwrap();
     store.set_observer(Rc::new(hub.clone())).unwrap();

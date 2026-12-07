@@ -339,6 +339,10 @@ pub struct EngineOptions {
     pub observer: Option<Rc<dyn LifecycleObserver>>,
     /// Gives the server `create_transcode_capacity(&config.transcode)` (`createTranscodeRuntime(config.transcode).capacity`).
     pub with_capacity: bool,
+    /// Wall clock of the server (`startedAt`, `lastMediaAt`); default: the system clock.
+    pub now: Option<neolab_media_engine::log::Clock>,
+    /// Monotonic clock of the server (`durationMs`); default: `mono_clock()`.
+    pub mono: Option<neolab_media_engine::log::MonoClock>,
 }
 
 impl EngineOptions {
@@ -439,6 +443,8 @@ pub async fn start_engine(opts: EngineOptions) -> Engine {
     so.on_ingest_bytes = opts.on_ingest_bytes;
     so.on_tcp_rejected = opts.on_tcp_rejected;
     so.on_admission = opts.on_admission;
+    so.now = opts.now;
+    so.mono = opts.mono;
     let server = create_rtmp_server(so).unwrap_or_else(|e| panic!("{e}"));
     let listening = server
         .listen()

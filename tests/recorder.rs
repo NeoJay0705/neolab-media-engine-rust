@@ -5,7 +5,7 @@
 //! each timer at its own time with the promise jobs between. Here every test runs on tokio's paused clock (`start_paused`) inside a
 //! `LocalSet`; `advance(ms)` is `tokio::time::sleep(ms)` (the auto-advance visits each timer deadline in order and runs the ready tasks
 //! before the clock moves) followed by `settle()`; `flush()` is `advance(0)`. A single `tokio::time::advance` jump is not used (it
-//! fires all due timers at the final time). The recorder's `now` and the rig's `HlsStore` `now` are bound to the paused clock, so
+//! fires all due timers at the final time). The recorder's `mono` and the rig's `HlsStore` `mono` are bound to the paused clock, so
 //! `Date.now()` of the Node tests is `rig.now()`.
 //!
 //! Helpers translated with the file: `FakeStore` (handler per attempt, `puts`, `attempts`, `attempts_of`), `failing`,
@@ -275,7 +275,7 @@ fn rig_with(prefix: &str, f: impl FnOnce(&mut RecordingConfig)) -> Rig {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: None,
-        now: Some(now.clone()),
+        mono: Some(now.clone()),
     });
     let os = FakeStore::new();
     let msgs: Rc<RefCell<Vec<RecordingMessage>>> = Rc::default();
@@ -309,7 +309,7 @@ fn rig_with(prefix: &str, f: impl FnOnce(&mut RecordingConfig)) -> Rig {
             Rc::new(move || c.failures.set(c.failures.get() + 1))
         }),
         logger: None,
-        now: Some(now.clone()),
+        mono: Some(now.clone()),
     });
     store.set_observer(rec.clone()).unwrap();
     rec.track(CID, SID);

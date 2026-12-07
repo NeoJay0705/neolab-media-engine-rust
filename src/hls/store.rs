@@ -26,7 +26,7 @@ use serde_json::json;
 
 use crate::config::HlsConfig;
 use crate::evloop::{self, TimerId};
-use crate::log::{Clock, Logger, system_clock};
+use crate::log::{Logger, MonoClock, mono_clock};
 use crate::media::cutter::Hint;
 use crate::media::js_round;
 pub use crate::media::rendition::{
@@ -282,7 +282,8 @@ struct RendInner {
 /// download a Partial Segment for at least three Target Durations after its EXT-X-PART tag is removed).
 pub struct RenditionState {
     hls: HlsConfig,
-    now: Clock,
+    /// Monotonic clock for the retired-segment grace (never a wall-clock value).
+    mono: MonoClock,
     pub id: String,
     pub role: RenditionRole,
     pub track: Option<u32>,
@@ -295,7 +296,7 @@ pub struct RenditionState {
 impl RenditionState {
     fn new(
         hls: HlsConfig,
-        now: Clock,
+        mono: MonoClock,
         id: String,
         role: RenditionRole,
         track: Option<u32>,
@@ -303,7 +304,7 @@ impl RenditionState {
     ) -> RenditionState {
         RenditionState {
             hls,
-            now,
+            mono,
             id,
             role,
             track,
@@ -661,7 +662,7 @@ impl RenditionState {
                 if seg.discontinuity {
                     i.disc_seq += 1;
                 }
-                let at = (self.now)();
+                let at = (self.mono)();
                 i.retired.push(Retired { seg, at });
             }
         }
@@ -671,7 +672,7 @@ impl RenditionState {
 
     fn purge_retired(&self, i: &mut RendInner) {
         let grace_ms = (3 * self.target_duration() * 1000) as i64;
-        let t = (self.now)();
+        let t = (self.mono)();
         i.retired.retain(|r| t - r.at <= grace_ms);
     }
 
@@ -715,7 +716,7 @@ struct ConnInner {
 /// The state of one connection: one `ver` and the set of renditions (P9 D12). `"0"` is the primary.
 pub struct ConnectionState {
     hls: HlsConfig,
-    now: Clock,
+    mono: MonoClock,
     pub stream_id: String,
     /// Incremented by the store with every state change (design P3 §3.2).
     ver: Cell<u64>,
@@ -725,10 +726,10 @@ pub struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new(hls: HlsConfig, now: Clock, stream_id: String) -> ConnectionState {
+    fn new(hls: HlsConfig, mono: MonoClock, stream_id: String) -> ConnectionState {
         let primary = Rc::new(RenditionState::new(
             hls.clone(),
-            Rc::clone(&now),
+            Rc::clone(&mono),
             "0".to_string(),
             RenditionRole::Source,
             None,
@@ -736,7 +737,7 @@ impl ConnectionState {
         ));
         ConnectionState {
             hls,
-            now,
+            mono,
             stream_id,
             ver: Cell::new(0),
             ended: Cell::new(false),
@@ -790,7 +791,7 @@ impl ConnectionState {
         i.next_id += 1;
         let r = Rc::new(RenditionState::new(
             self.hls.clone(),
-            Rc::clone(&self.now),
+            Rc::clone(&self.mono),
             id,
             spec.role,
             spec.track,
@@ -826,8 +827,8 @@ impl ConnectionState {
 pub struct StoreOptions {
     pub hls: HlsConfig,
     pub logger: Option<Logger>,
-    /// `Date.now`; default: the system clock.
-    pub now: Option<Clock>,
+    /// Monotonic milliseconds for the retired-segment grace (R1.7); default: [`mono_clock`]. Differences only.
+    pub mono: Option<MonoClock>,
 }
 
 /// Called after the events of one pipeline operation were applied; the argument is the connection id.
@@ -836,7 +837,7 @@ pub type StoreListener = Rc<dyn Fn(&str)>;
 struct StoreInner {
     hls: HlsConfig,
     logger: Option<Logger>,
-    now: Clock,
+    mono: MonoClock,
     /// connectionId -> (creation sequence, state); the sequence keeps the insertion order of a JS `Map`.
     states: RefCell<HashMap<String, (u64, Rc<ConnectionState>)>>,
     next_seq: Cell<u64>,
@@ -1018,7 +1019,7 @@ impl RenditionOut {
                 }
                 let s = Rc::new(ConnectionState::new(
                     self.store.hls.clone(),
-                    Rc::clone(&self.store.now),
+                    Rc::clone(&self.store.mono),
                     self.shared.stream_id.clone(),
                 ));
                 let seq = self.store.next_seq.get();
@@ -1300,7 +1301,7 @@ impl HlsStore {
             inner: Rc::new(StoreInner {
                 hls: opts.hls,
                 logger: opts.logger,
-                now: opts.now.unwrap_or_else(system_clock),
+                mono: opts.mono.unwrap_or_else(mono_clock),
                 states: RefCell::new(HashMap::new()),
                 next_seq: Cell::new(0),
                 timers: RefCell::new(HashMap::new()),

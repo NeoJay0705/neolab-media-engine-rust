@@ -76,7 +76,7 @@ async fn metadata_subscription_responses_are_dropped_when_they_end() {
             let store = HlsStore::new(StoreOptions {
                 hls: cfg,
                 logger: Some(logger.clone()),
-                now: None,
+                mono: None,
             });
             let hub = MetadataHub::new(MetadataHubOptions {
                 node_id: "node-test".into(),
@@ -85,6 +85,7 @@ async fn metadata_subscription_responses_are_dropped_when_they_end() {
                 store: Rc::new(store.clone()),
                 logger,
                 backlog_threshold_bytes: None,
+                mono: None,
             })
             .unwrap();
             store.set_observer(Rc::new(hub.clone())).unwrap();

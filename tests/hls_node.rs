@@ -177,7 +177,7 @@ async fn run_rust(ops: &[Op], h: &HlsConfig, u: &Universe) -> Vec<Value> {
     let store = HlsStore::new(StoreOptions {
         hls: h.clone(),
         logger: Some(create_logger(Some(Rc::new(|_: &str| {})), None, None)),
-        now: Some(Rc::new(move || c2.get())),
+        mono: Some(Rc::new(move || c2.get())),
     });
     let conn = store.output(CID, SID);
     let mut outs: Vec<Rc<dyn PipelineOutput>> = vec![conn.clone()];

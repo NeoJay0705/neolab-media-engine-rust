@@ -31,7 +31,7 @@ use super::proxy::{ProxyParser, ProxyResult};
 pub use super::sink::{CloseReason, IngestInfo, MediaSink, SinkControl, SinkFactory};
 use crate::config::Config;
 use crate::evloop::{self, TimerId};
-use crate::log::Logger;
+use crate::log::{Clock, Logger, MonoClock, mono_clock, system_clock};
 use crate::netsock::{self, Socket};
 use crate::reload::credentials::Credentials;
 use crate::tls::TlsMaterial;
@@ -81,6 +81,10 @@ pub struct RtmpServerOptions {
     pub on_admission: Option<AdmissionCallback>,
     /// P9 D20 T1: the node's transcoding capacity; absent: a hook ladder with entries is rejected with `transcode_capacity`.
     pub transcode_capacity: Option<Rc<TranscodeCapacity>>,
+    /// Wall clock for `startedAt` / `lastMediaAt`; default: the system clock.
+    pub now: Option<Clock>,
+    /// Monotonic clock for connection durations (R1.7); default: [`mono_clock`].
+    pub mono: Option<MonoClock>,
 }
 
 impl RtmpServerOptions {
@@ -105,6 +109,8 @@ impl RtmpServerOptions {
             on_tcp_rejected: None,
             on_admission: None,
             transcode_capacity: None,
+            now: None,
+            mono: None,
         }
     }
 }
@@ -133,6 +139,8 @@ struct Inner {
     on_tcp_rejected: Option<Rc<dyn Fn()>>,
     on_admission: Option<AdmissionCallback>,
     transcode_capacity: Option<Rc<TranscodeCapacity>>,
+    now: Clock,
+    mono: MonoClock,
     /// Every RtmpConnection, for teardown.
     connections: RefCell<Vec<Rc<RtmpConnection>>>,
     /// Connections with a connectionId that are not logically closed (insertion order, as a JS `Map`).
@@ -219,6 +227,8 @@ pub fn create_rtmp_server(opts: RtmpServerOptions) -> Result<RtmpServer, String>
             on_tcp_rejected: opts.on_tcp_rejected,
             on_admission: opts.on_admission,
             transcode_capacity: opts.transcode_capacity,
+            now: opts.now.unwrap_or_else(system_clock),
+            mono: opts.mono.unwrap_or_else(mono_clock),
             connections: RefCell::new(Vec::new()),
             registry: RefCell::new(Vec::new()),
             raw_sockets: RefCell::new(BTreeMap::new()),
@@ -288,6 +298,8 @@ impl Inner {
                 }),
                 on_admission: self.on_admission.clone(),
                 transcode_capacity: self.transcode_capacity.clone(),
+                now: Rc::clone(&self.now),
+                mono: Rc::clone(&self.mono),
                 on_ingest_bytes: self.on_ingest_bytes.clone(),
                 register: Rc::new(move |c, id| {
                     if let Some(i) = w_reg.upgrade() {

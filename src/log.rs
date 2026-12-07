@@ -283,6 +283,25 @@ pub fn system_clock() -> Clock {
     Rc::new(now_ms)
 }
 
+/// Monotonic milliseconds (see [`mono_clock`]); injectable so tests can drive it independently of the wall clock.
+pub type MonoClock = Rc<dyn Fn() -> i64>;
+
+/// Milliseconds elapsed since a process-wide origin, measured with `tokio::time::Instant` (monotonic; follows paused
+/// tokio time in tests). The value has no meaning as a date: use it ONLY for differences (durations, timeouts, retry
+/// limits, back-off, grace periods). Wall-clock timestamps (`ts`, `PROGRAM-DATE-TIME`, index times, SigV4) stay on
+/// [`system_clock`].
+pub fn mono_clock() -> MonoClock {
+    Rc::new(mono_now_ms)
+}
+
+fn mono_now_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
+    let origin = *ORIGIN.get_or_init(tokio::time::Instant::now);
+    tokio::time::Instant::now()
+        .saturating_duration_since(origin)
+        .as_millis() as i64
+}
+
 /// Field names that must never reach a log line (secrets).
 const REDACTED_KEYS: [&str; 7] = [
     "streamKey",

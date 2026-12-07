@@ -27,7 +27,7 @@ use crate::evloop::{self, TimerId};
 use crate::hls::store::{HlsStore, StoreChange, StoreObserver, StoreSnapshot};
 use crate::http::h1::{BodyError, Request, ResponseHandle};
 use crate::jsfmt::json_stringify;
-use crate::log::Logger;
+use crate::log::{Logger, MonoClock, mono_clock};
 use crate::metrics::engine::SubscriptionMetrics;
 
 /// Request body limit of the subscribe route (design §4.1).
@@ -61,6 +61,8 @@ pub struct MetadataHubOptions {
     pub logger: Logger,
     /// Override of the backlog threshold, for tests (>= 65536).
     pub backlog_threshold_bytes: Option<u64>,
+    /// Monotonic milliseconds for the no-progress watchdog and `durationMs` (R1.7); default: [`mono_clock`]. Differences only.
+    pub mono: Option<MonoClock>,
 }
 
 /// Read-only view of one subscription's internal state (tests, diagnostics).
@@ -79,12 +81,6 @@ pub struct SubscriptionStats {
 
 fn heartbeat() -> Message {
     json!({"type": "heartbeat"})
-}
-
-fn date_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// `performance.now()`: milliseconds since the first call of the process.
@@ -126,6 +122,8 @@ struct HubCtx {
     threshold: usize,
     store: Rc<dyn MetadataStore>,
     logger: Logger,
+    /// Monotonic clock (R1.7): the watchdog and `durationMs` are differences of it.
+    mono: MonoClock,
 }
 
 /// Insertion-ordered map with `Map.set` semantics (an existing key keeps its position).
@@ -184,6 +182,7 @@ struct Subscription {
     remote: String,
     filter: SubscribeFilter,
     hub: Weak<HubInner>,
+    /// `ctx.mono` at creation (monotonic; only for `durationMs`).
     started_at: i64,
     /// Set when the response emitted `finish` or `close` (or was destroyed).
     done: Cell<bool>,
@@ -199,6 +198,7 @@ impl Subscription {
         filter: SubscribeFilter,
         hub: Weak<HubInner>,
     ) -> Rc<Subscription> {
+        let started_at = (ctx.mono)();
         let sub = Rc::new(Subscription {
             ctx,
             res,
@@ -206,7 +206,7 @@ impl Subscription {
             remote,
             filter,
             hub,
-            started_at: date_now(),
+            started_at,
             done: Cell::new(false),
             st: RefCell::new(State {
                 known: HashMap::new(),
@@ -570,7 +570,7 @@ impl Subscription {
         let mut st = self.st.borrow_mut();
         st.coalescing = true;
         st.last_length = len;
-        st.last_progress_at = date_now();
+        st.last_progress_at = (self.ctx.mono)();
         st.drained = false;
         st.watchdog = Some(wd);
     }
@@ -594,7 +594,7 @@ impl Subscription {
             if st.dead {
                 return;
             }
-            let now = date_now();
+            let now = (self.ctx.mono)();
             let len = self.res.writable_length();
             if len < st.last_length || st.drained {
                 st.last_progress_at = now;
@@ -758,7 +758,7 @@ impl Subscription {
         f.extend(self.filter_fields());
         f.push(("reason", json!(reason)));
         f.push(("known", json!(known)));
-        f.push(("durationMs", json!(date_now() - self.started_at)));
+        f.push(("durationMs", json!((self.ctx.mono)() - self.started_at)));
         self.ctx.logger.info("metadata subscription closed", &f);
         self.st.borrow_mut().known.clear();
         self.done.set(true);
@@ -809,6 +809,7 @@ impl MetadataHub {
                     threshold: threshold as usize,
                     store: opts.store,
                     logger: opts.logger,
+                    mono: opts.mono.unwrap_or_else(mono_clock),
                 }),
             }),
         })

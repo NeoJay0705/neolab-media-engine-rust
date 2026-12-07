@@ -64,7 +64,7 @@ fn setup() -> Fx {
     let store = HlsStore::new(StoreOptions {
         hls: hls(),
         logger: Some(create_logger(Some(Rc::new(|_: &str| {})), None, None)),
-        now: None,
+        mono: None,
     });
     let waiters = Waiters::new(&store, 600_000);
     Fx {

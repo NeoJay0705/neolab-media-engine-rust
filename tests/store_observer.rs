@@ -79,7 +79,7 @@ fn setup() -> Setup {
     let store = HlsStore::new(StoreOptions {
         hls: cfg(),
         logger: Some(create_logger(Some(Rc::new(|_: &str| {})), None, None)),
-        now: None,
+        mono: None,
     });
     let obs = Rc::new(Obs::default());
     store.set_observer(obs.clone()).unwrap();
@@ -580,7 +580,7 @@ async fn observer_exceptions_are_caught_and_logged_the_store_keeps_working() {
                 None,
                 None,
             )),
-            now: None,
+            mono: None,
         });
         s2.set_observer(Rc::new(Boom)).unwrap();
         let q = Producer::new(s2.output(CID, SID));

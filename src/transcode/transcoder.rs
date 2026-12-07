@@ -3,9 +3,9 @@
 //! FFmpeg session at a time that encodes all of them. A session starts at a scheduler `start`, ends at a source discontinuity,
 //! and a failure puts every follower in outage until a later session (after a doubling delay) recovers at a `start`.
 //!
-//! Restart policy (M3 addendum PD4): the back-off is **not** a timer. A failure sets `not_before = now() + delay` and doubles
+//! Restart policy (M3 addendum PD4): the back-off is **not** a timer. A failure sets `not_before = mono_now() + delay` and doubles
 //! the delay up to `transcode.restartMaxDelayMs`; the next scheduler `start` ([`Inner::begin_pending`]) starts a session only
-//! when `now() >= not_before`. The delay is back to 1 s once a session completed a segment on every output
+//! when `mono_now() >= not_before` (monotonic clock, R1.7). The delay is back to 1 s once a session completed a segment on every output
 //! ([`Inner::maybe_reset_delay`]).
 //!
 //! Ownership (design P1): Node's object is an `Rc<Inner>` whose callbacks (the scheduler listener, the followers'
@@ -40,7 +40,7 @@ use super::session::{FfmpegSession, SessionHandlers, SessionOptions, SessionOutp
 use super::types::{AudioFrame, CreateFollowerOpts, Transcoder, TranscoderFactory, TranscoderHost};
 use super::{TranscodeHooks, js_throw};
 use crate::config::TranscodeEncoder;
-use crate::log::{Clock, system_clock};
+use crate::log::{MonoClock, mono_clock};
 use crate::media::aac::AacConfig;
 use crate::media::avc::VideoConfig;
 use crate::media::cutter::CutterError;
@@ -89,8 +89,8 @@ pub struct TranscoderDeps {
     pub probe: Rc<dyn ProbeRequester>,
     /// §5 metrics.
     pub hooks: Option<TranscodeHooks>,
-    /// `Date.now` (default: the system clock).
-    pub now: Option<Clock>,
+    /// Monotonic milliseconds for the restart back-off `not_before` (R1.7); default: [`mono_clock`]. Differences only.
+    pub mono: Option<MonoClock>,
     /// Starts a session (default: the FFmpeg process).
     pub start_session: Option<StartSession>,
 }
@@ -330,7 +330,7 @@ struct Inner {
     delay_ms: Cell<i64>,
     /// A failure happened and no session has started since.
     need_restart: Cell<bool>,
-    now: Clock,
+    mono: MonoClock,
 }
 
 fn same_run(a: &Option<Rc<Run>>, b: &Option<Rc<Run>>) -> bool {
@@ -405,7 +405,7 @@ impl SessionHandlers for Handlers {
 
 impl Inner {
     fn new(host: TranscoderHost, deps: TranscoderDeps) -> Rc<Inner> {
-        let now = deps.now.clone().unwrap_or_else(system_clock);
+        let mono = deps.mono.clone().unwrap_or_else(mono_clock);
         let inner = Rc::new_cyclic(|weak: &Weak<Inner>| Inner {
             plan: RefCell::new(host.plan.clone()),
             src_video: RefCell::new(host.source.video.clone()),
@@ -423,7 +423,7 @@ impl Inner {
             not_before: Cell::new(0),
             delay_ms: Cell::new(RESTART_DELAY_MS),
             need_restart: Cell::new(false),
-            now,
+            mono,
         });
         // Called before every other listener (the primary's too): on every command this transcoder acts first (recovery before
         // anyone sees a `start`).
@@ -445,8 +445,8 @@ impl Inner {
         inner
     }
 
-    fn now(&self) -> i64 {
-        (self.now)()
+    fn mono_now(&self) -> i64 {
+        (self.mono)()
     }
 
     fn add_slot(&self, idx: usize, planned: PlannedRendition) -> Rc<Slot> {
@@ -619,7 +619,7 @@ impl Inner {
 
     /// A session starts at this keyframe once enough is known: the restart delay has passed and something is to be encoded.
     fn begin_pending(&self, c: StartCmd, synthetic: bool) {
-        if self.now() < self.not_before.get() || !self.can_run() {
+        if self.mono_now() < self.not_before.get() || !self.can_run() {
             return;
         }
         *self.pending.borrow_mut() = Some(Rc::new(Pending {
@@ -925,7 +925,7 @@ impl Inner {
             end_grace_ms: None,
             kill_grace_ms: None,
             env: None,
-            now: None,
+            mono: None,
         };
         *self.run.borrow_mut() = Some(Rc::clone(&run));
         if p.restart {
@@ -1237,7 +1237,7 @@ impl Inner {
             ok(self.host.shared_audio.set_outage(true)); // R5.15: every rendition depends on the AAC output and has the gap (D18)
         }
         let delay = self.delay_ms.get();
-        self.not_before.set(self.now() + delay);
+        self.not_before.set(self.mono_now() + delay);
         self.delay_ms.set(i64::min(
             delay * 2,
             self.host.config.restart_max_delay_ms as i64,

@@ -529,7 +529,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
     let store = HlsStore::new(StoreOptions {
         hls: config.hls.clone(),
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     // P3 design §6: the hub observes the store before any listener starts.
     let metadata = Rc::new(MetadataHub::new(MetadataHubOptions {
@@ -539,6 +539,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
         store: Rc::new(store.clone()) as Rc<dyn MetadataStore>,
         logger: logger.clone(),
         backlog_threshold_bytes: None,
+        mono: None,
     })?);
     let _ = late.metadata.set(Rc::clone(&metadata));
     // P10 D1: with storage configured, the recorder observes the same store; ONE observer calls the hub, then the
@@ -567,7 +568,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
                 }
             })),
             logger: Some(logger.clone()),
-            now: None,
+            mono: None,
         });
         let _ = late.recorder.set(Rc::clone(&recorder));
         recorder

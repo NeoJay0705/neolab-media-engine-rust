@@ -173,7 +173,7 @@ impl Pair {
         let store = HlsStore::new(StoreOptions {
             hls: cfgs[0].hls.clone(),
             logger: Some(logger.clone()),
-            now: Some(Rc::new(|| CLOCK)),
+            mono: Some(Rc::new(|| CLOCK)),
         });
         let mut servers = Vec::new();
         let mut rust_ports = [0u16; 2];

@@ -492,7 +492,7 @@ async fn rig() -> (HlsStore, MetadataHub, Pipe) {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "n".into(),
@@ -501,6 +501,7 @@ async fn rig() -> (HlsStore, MetadataHub, Pipe) {
         store: Rc::new(store.clone()),
         logger,
         backlog_threshold_bytes: None,
+        mono: None,
     })
     .unwrap();
     let res = Pipe::subscribe(&hub, &json!({"streamIds": [SID]}).to_string()).await;

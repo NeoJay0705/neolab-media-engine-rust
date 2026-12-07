@@ -219,7 +219,7 @@ fn setup() -> Rig {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "n".into(),
@@ -228,6 +228,7 @@ fn setup() -> Rig {
         store: Rc::new(store.clone()),
         logger,
         backlog_threshold_bytes: Some(65536),
+        mono: None,
     })
     .unwrap();
     store.set_observer(Rc::new(hub.clone())).unwrap();

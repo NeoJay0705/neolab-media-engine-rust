@@ -236,6 +236,8 @@ pub struct TcRigOptions {
     pub video: Option<VideoConfig>,
     /// Source keyframe interval in frames (default 25: every second at 25 fps).
     pub key_every: Option<usize>,
+    /// Monotonic clock of the transcoder (default: the frame time of the last fed frame).
+    pub mono: Option<neolab_media_engine::log::MonoClock>,
 }
 
 pub fn e(height: u32) -> LadderEntry {
@@ -495,10 +497,10 @@ impl TcRig {
                     })
                 },
             }),
-            now: Some({
+            mono: Some(o.mono.clone().unwrap_or_else(|| {
                 let c = Rc::clone(&clock);
                 Rc::new(move || c.get())
-            }),
+            })),
             start_session: Some({
                 let sessions = Rc::clone(&sessions);
                 Rc::new(move |opts, h| {

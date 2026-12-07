@@ -374,6 +374,8 @@ pub struct HubFixtureOptions {
     /// Default 60000: no heartbeat unless a test asks for it.
     pub heartbeat_interval_ms: u64,
     pub backlog_threshold_bytes: Option<u64>,
+    /// Monotonic clock of the hub (no-progress watchdog, `durationMs`); default: `mono_clock()`.
+    pub mono: Option<neolab_media_engine::log::MonoClock>,
 }
 
 impl Default for HubFixtureOptions {
@@ -385,6 +387,7 @@ impl Default for HubFixtureOptions {
             no_progress_timeout_ms: 30000,
             heartbeat_interval_ms: 60000,
             backlog_threshold_bytes: None,
+            mono: None,
         }
     }
 }
@@ -420,7 +423,7 @@ pub async fn start_hub_server(o: HubFixtureOptions) -> HubFixture {
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "node-test".into(),
@@ -429,6 +432,7 @@ pub async fn start_hub_server(o: HubFixtureOptions) -> HubFixture {
         store: Rc::new(store.clone()),
         logger,
         backlog_threshold_bytes: o.backlog_threshold_bytes,
+        mono: o.mono.clone(),
     })
     .expect("hub");
     store.set_observer(Rc::new(hub.clone())).unwrap();

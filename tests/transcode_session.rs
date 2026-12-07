@@ -193,7 +193,7 @@ fn base_options(fake: &Value, outputs: usize) -> SessionOptions {
         end_grace_ms: None,
         kill_grace_ms: None,
         env: Some(default_env(fake)),
-        now: None,
+        mono: None,
     }
 }
 

@@ -120,7 +120,7 @@ pub async fn start_full(o: FullOptions) -> Full {
     let store = HlsStore::new(neolab_media_engine::hls::store::StoreOptions {
         hls: config.hls.clone(),
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let http = create_http_server(HttpServerOptions {
         config: config.clone(),

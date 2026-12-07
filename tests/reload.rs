@@ -331,7 +331,7 @@ async fn start(o: StartOpts) -> Fixture {
     let store = HlsStore::new(StoreOptions {
         hls: config.hls.clone(),
         logger: Some(logger.clone()),
-        now: None,
+        mono: None,
     });
     let tls_of = |name: &str, c: &TlsConfig| {
         load_tls_material(

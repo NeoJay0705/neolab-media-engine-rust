@@ -45,7 +45,7 @@ use super::flvreader::{
 use super::mkv::{MkvError, MkvTrack, MkvWriter};
 use crate::evloop::{self, TimerId};
 use crate::jsfmt::number_to_string;
-use crate::log::{Clock, Logger, system_clock};
+use crate::log::{Logger, MonoClock, mono_clock};
 use crate::media::aac::AacConfig;
 use crate::media::avc::VideoConfig;
 use crate::media::fmp4::VIDEO_TIMESCALE;
@@ -140,8 +140,8 @@ pub struct SessionOptions {
     pub kill_grace_ms: Option<u64>,
     /// The child's whole environment (`None`: the engine's own).
     pub env: Option<Vec<(String, String)>>,
-    /// `Date.now` (default: the system clock).
-    pub now: Option<Clock>,
+    /// Monotonic milliseconds for the write marks and the stall check (R1.7); default: [`mono_clock`]. Differences only.
+    pub mono: Option<MonoClock>,
 }
 
 const STDERR_TAIL: usize = 20;
@@ -531,7 +531,7 @@ struct Inner {
     state: Cell<State>,
     pid: Cell<Option<u32>>,
     mkv: RefCell<MkvWriter>,
-    now: Clock,
+    mono: MonoClock,
     readers: Vec<RefCell<FlvReader>>,
     ended: Vec<Cell<bool>>,
     last_frame_at: Vec<Cell<i64>>,
@@ -595,7 +595,7 @@ impl FfmpegSession {
             }
         }
         let mkv = MkvWriter::new(o.tracks).map_err(|e| e.0)?;
-        let now = o.now.unwrap_or_else(system_clock);
+        let mono = o.mono.unwrap_or_else(mono_clock);
         let n = o.outputs.len();
         let base_ms = o.base_ticks / (f64::from(VIDEO_TIMESCALE) / 1000.0);
         let opts = Opts {
@@ -623,7 +623,7 @@ impl FfmpegSession {
                 state: Cell::new(State::Running),
                 pid: Cell::new(None),
                 mkv: RefCell::new(mkv),
-                now,
+                mono,
                 readers,
                 ended: (0..n).map(|_| Cell::new(false)).collect(),
                 last_frame_at: (0..n).map(|_| Cell::new(0)).collect(),
@@ -690,7 +690,7 @@ impl FfmpegSession {
         let pts = js_max0(js_round(
             (f.dts + f.cts - s.o.base_ticks) / (f64::from(VIDEO_TIMESCALE) / 1000.0),
         ));
-        let t = (s.now)();
+        let t = (s.mono)();
         s.mark_input(t);
         let block =
             s.mkv
@@ -718,7 +718,7 @@ impl FfmpegSession {
         if pts < 0.0 {
             return Ok(());
         }
-        s.mark_input((s.now)());
+        s.mark_input((s.mono)());
         let block = s
             .mkv
             .borrow_mut()
@@ -767,7 +767,7 @@ fn new_reader(w: &Weak<Inner>, i: usize, spec: &SessionOutputSpec, base_ms: f64)
     let touch = |w: Weak<Inner>| {
         move || {
             if let Some(s) = w.upgrade() {
-                s.last_frame_at[i].set((s.now)());
+                s.last_frame_at[i].set((s.mono)());
             }
         }
     };
@@ -1096,7 +1096,7 @@ impl Inner {
         if self.state.get() != State::Running || self.first_write_at.get().is_none() {
             return;
         }
-        let t = (self.now)();
+        let t = (self.mono)();
         let stall = i128::from(self.o.stall_timeout_ms);
         if i128::from(t - self.last_write_at.get()) > stall {
             return; // the input is not being fed

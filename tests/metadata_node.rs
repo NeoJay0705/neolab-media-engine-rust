@@ -478,7 +478,7 @@ async fn run_rust(ops: &[M], hls: &HlsConfig) -> Value {
     let store = HlsStore::new(StoreOptions {
         hls: hls.clone(),
         logger: Some(logger_to(&logs)),
-        now: Some(Rc::new(|| NOW)),
+        mono: Some(Rc::new(|| NOW)),
     });
     let hub = MetadataHub::new(MetadataHubOptions {
         node_id: "node-test".into(),
@@ -487,6 +487,7 @@ async fn run_rust(ops: &[M], hls: &HlsConfig) -> Value {
         store: Rc::new(store.clone()),
         logger: logger_to(&logs),
         backlog_threshold_bytes: Some(THRESHOLD),
+        mono: None,
     })
     .unwrap();
     store.set_observer(Rc::new(hub.clone())).unwrap();

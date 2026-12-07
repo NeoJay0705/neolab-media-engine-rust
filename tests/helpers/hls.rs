@@ -112,7 +112,7 @@ pub async fn start_hls_with(o: HlsOptions) -> HlsFixture {
     let store = HlsStore::new(StoreOptions {
         hls: config.hls.clone(),
         logger: Some(logger.clone()),
-        now: Some({
+        mono: Some({
             let c = clock.clone();
             Rc::new(move || c.get())
         }),
