@@ -1,0 +1,64 @@
+[package]
+name = "neolab-media-engine-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Coverage-guided fuzz targets (cargo-fuzz) for the parsers an RTMP/RTMPS encoder controls (review-closeout R3.2, design D3)"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the main package's workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+neolab-media-engine = { path = ".." }
+bytes = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros", "sync"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+# Used by the seed generator only (it includes the test helpers of ../tests/helpers by path).
+hmac = "0.12"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[[bin]]
+name = "rtmp_chunk"
+path = "fuzz_targets/rtmp_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy"
+path = "fuzz_targets/proxy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtmp_session"
+path = "fuzz_targets/rtmp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtmp_publish"
+path = "fuzz_targets/rtmp_publish.rs"
+test = false
+doc = false
+bench = false
+
+# `cargo run --manifest-path fuzz/Cargo.toml --bin gen_seeds` writes the seed corpus into fuzz/corpus/.
+[[bin]]
+name = "gen_seeds"
+path = "src/bin/gen_seeds.rs"
+test = false
+doc = false
+bench = false

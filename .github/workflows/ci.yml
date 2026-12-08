@@ -20,6 +20,9 @@ jobs:
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
+      # fuzz/ is its own workspace with its own Cargo.lock; libfuzzer-sys checks on the stable toolchain (the fuzz runs need nightly).
+      - name: Check the fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Test
         run: cargo test --locked
       - name: Build the release binary
