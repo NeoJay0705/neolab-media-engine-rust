@@ -39,14 +39,15 @@ fn the_callback_runs_after_the_budget_and_not_before() {
 #[test]
 fn a_cancelled_watchdog_never_calls_the_callback() {
     let (tx, rx) = mpsc::channel();
-    let h = start_shutdown_watchdog(Duration::from_millis(200), move || {
+    // A long budget: the cancel below lands first even on a loaded machine.
+    let h = start_shutdown_watchdog(Duration::from_secs(30), move || {
         let _ = tx.send(());
     });
     std::thread::sleep(Duration::from_millis(50));
-    h.cancel();
+    assert!(h.cancel(), "cancelled before the deadline");
     // The thread ends and drops the sender without sending.
     assert_eq!(
-        rx.recv_timeout(Duration::from_millis(800)),
+        rx.recv_timeout(Duration::from_secs(10)),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
 }

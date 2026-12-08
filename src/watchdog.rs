@@ -26,6 +26,7 @@ impl WatchdogHandle {
     /// Cancels the watchdog: its thread ends without calling its action. Returns `true` when the watchdog is cancelled
     /// (the transition Armed -> Cancelled; also when it was already cancelled, so the call is idempotent), and `false`
     /// when it already expired: then `on_expire` runs or ran, and the caller must not end the process itself.
+    #[must_use = "false means the watchdog expired and its action runs: the caller must not end the process itself"]
     pub fn cancel(&self) -> bool {
         let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         let cancelled = match *st {
@@ -99,12 +100,19 @@ mod tests {
     fn cancel_before_deadline_returns_true_and_on_expire_never_runs() {
         let ran = Arc::new(AtomicUsize::new(0));
         let r = Arc::clone(&ran);
-        let h = start_shutdown_watchdog(Duration::from_millis(300), move || {
+        let (tx, rx) = mpsc::channel::<()>();
+        // A long budget: the cancel below lands first even on a loaded machine.
+        let h = start_shutdown_watchdog(Duration::from_secs(30), move || {
             r.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
         });
         assert!(h.cancel());
         assert!(h.cancel(), "cancel is idempotent");
-        std::thread::sleep(Duration::from_millis(500));
+        // The thread ends and drops `on_expire` (and its sender) without calling it.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
@@ -124,7 +132,11 @@ mod tests {
         assert!(!h.cancel(), "cancel after the expiry must report false");
         assert!(!h.cancel());
         release_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        // `on_expire` returned and was dropped with its sender: it ran once and will not run again.
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }
