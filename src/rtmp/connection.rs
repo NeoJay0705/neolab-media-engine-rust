@@ -36,6 +36,12 @@ use crate::netsock::{Socket, SocketListener};
 use crate::transcode::capacity::{TranscodeCapacity, TranscodeLease};
 use crate::transcode::types::IngestTranscode;
 
+/// Bytes of incomplete RTMP messages a connection may hold, and the longest message it accepts, until a publish is
+/// admitted: `min(PRE_ADMISSION_LIMIT, rtmp.maxMessageBytes)`. The admitted path lifts it to the configured
+/// limits (`maxMessageBytes` per message, 2 × `maxMessageBytes` incomplete). Review-closeout R3.1: a deviation from
+/// Node `v0.1.0` (which allows `maxMessageBytes` before the hook), approved by the user.
+pub const PRE_ADMISSION_LIMIT: usize = 65536;
+
 const OWN_WINDOW_ACK_SIZE: u32 = 5_000_000;
 const OWN_PEER_BANDWIDTH: u32 = 5_000_000;
 const OWN_CHUNK_SIZE: usize = 4096;
@@ -268,6 +274,7 @@ impl RtmpConnection {
             let w = weak.clone();
             let parser = ChunkParser::new(ChunkParserOptions {
                 max_message_bytes: cfg.rtmp.max_message_bytes as usize,
+                initial_limit: Some(PRE_ADMISSION_LIMIT),
                 on_message: Box::new(move |m| {
                     if let Some(c) = w.upgrade() {
                         c.on_message(m);
@@ -1063,6 +1070,8 @@ impl RtmpConnection {
             .set(Some(self.after(self.cfg.rtmp.no_media_timeout_ms, |c| {
                 c.close(CloseReason::Timeout, Some("no_media"), false)
             })));
+        // Input buffered during the hook is still unparsed (parser paused): lift before it is processed.
+        self.parser.lift_limit();
         self.parser.resume()?;
         if !self.closed.get() {
             self.socket.resume();

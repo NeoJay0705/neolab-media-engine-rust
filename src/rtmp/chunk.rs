@@ -57,6 +57,9 @@ struct ChunkStreamState {
 
 pub struct ChunkParserOptions {
     pub max_message_bytes: usize,
+    /// When set, the message limit and the incomplete-bytes limit both start at `min(initial_limit, max_message_bytes)`
+    /// until `lift_limit()`; otherwise they are `max_message_bytes` and `2 * max_message_bytes`.
+    pub initial_limit: Option<usize>,
     pub on_message: Box<dyn FnMut(RtmpMessage)>,
 }
 
@@ -80,6 +83,10 @@ enum Step {
 /// Violations are returned from `push()`/`resume()`; the parser must not be used afterwards.
 pub struct ChunkParser {
     max_message_bytes: usize,
+    /// Active limit of one message's declared length.
+    message_limit: Cell<usize>,
+    /// Active limit of incomplete-message bytes buffered across all chunk streams.
+    buffered_limit: Cell<usize>,
     on_message: RefCell<Box<dyn FnMut(RtmpMessage)>>,
     inner: RefCell<Inner>,
     paused: Cell<bool>,
@@ -96,8 +103,17 @@ fn u32_be(b: &[u8]) -> u32 {
 
 impl ChunkParser {
     pub fn new(opts: ChunkParserOptions) -> ChunkParser {
+        let (message_limit, buffered_limit) = match opts.initial_limit {
+            Some(x) => {
+                let l = x.min(opts.max_message_bytes);
+                (l, l)
+            }
+            None => (opts.max_message_bytes, 2 * opts.max_message_bytes),
+        };
         ChunkParser {
             max_message_bytes: opts.max_message_bytes,
+            message_limit: Cell::new(message_limit),
+            buffered_limit: Cell::new(buffered_limit),
             on_message: RefCell::new(opts.on_message),
             inner: RefCell::new(Inner {
                 buf: Bytes::new(),
@@ -109,6 +125,17 @@ impl ChunkParser {
             paused: Cell::new(false),
             draining: Cell::new(false),
         }
+    }
+
+    /// Sets the full limits (`max_message_bytes` and `2 * max_message_bytes`).
+    pub fn lift_limit(&self) {
+        self.message_limit.set(self.max_message_bytes);
+        self.buffered_limit.set(2 * self.max_message_bytes);
+    }
+
+    /// Bytes of incomplete messages currently buffered across all chunk streams.
+    pub fn buffered_bytes(&self) -> usize {
+        self.inner.borrow().buffered_bytes
     }
 
     pub fn peer_chunk_size(&self) -> usize {
@@ -158,7 +185,10 @@ impl ChunkParser {
 
     fn drain_loop(&self) -> Result<(), ProtocolError> {
         while !self.paused.get() {
-            let step = self.inner.borrow_mut().step(self.max_message_bytes)?;
+            let step = self
+                .inner
+                .borrow_mut()
+                .step(self.message_limit.get(), self.buffered_limit.get())?;
             match step {
                 Step::NeedMore => break,
                 Step::Continue => {}
@@ -171,7 +201,7 @@ impl ChunkParser {
 
 impl Inner {
     /// Parses at most one chunk. `NeedMore` when more bytes are needed.
-    fn step(&mut self, max_message_bytes: usize) -> Result<Step, ProtocolError> {
+    fn step(&mut self, message_limit: usize, buffered_limit: usize) -> Result<Step, ProtocolError> {
         let buf = self.buf.clone();
         let avail = buf.len();
         let mut q = self.pos;
@@ -255,9 +285,9 @@ impl Inner {
             q += 4;
         }
 
-        if !continuation && length > max_message_bytes {
+        if !continuation && length > message_limit {
             return Err(ProtocolError::new(format!(
-                "message length {length} exceeds limit {max_message_bytes}"
+                "message length {length} exceeds limit {message_limit}"
             )));
         }
 
@@ -270,10 +300,9 @@ impl Inner {
         if avail - q < n {
             return Ok(Step::NeedMore);
         }
-        if self.buffered_bytes + n > 2 * max_message_bytes {
+        if self.buffered_bytes + n > buffered_limit {
             return Err(ProtocolError::new(format!(
-                "buffered incomplete messages exceed {} bytes",
-                2 * max_message_bytes
+                "buffered incomplete messages exceed {buffered_limit} bytes"
             )));
         }
 

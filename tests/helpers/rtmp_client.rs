@@ -355,6 +355,7 @@ impl RawRtmpClient {
             let sink = Rc::clone(&sh);
             let parser = ChunkParser::new(ChunkParserOptions {
                 max_message_bytes: 1 << 24,
+                initial_limit: None,
                 on_message: Box::new(move |m| sink.messages.borrow_mut().push(m)),
             });
             let mut hs_buf: Vec<u8> = Vec::new();

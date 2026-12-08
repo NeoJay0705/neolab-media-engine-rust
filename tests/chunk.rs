@@ -88,6 +88,7 @@ fn collect(max: usize) -> Collected {
     let sink = Rc::clone(&msgs);
     let parser = Rc::new(ChunkParser::new(ChunkParserOptions {
         max_message_bytes: max,
+        initial_limit: None,
         on_message: Box::new(move |m| sink.borrow_mut().push(m)),
     }));
     Collected { parser, msgs }
@@ -418,6 +419,7 @@ fn stops_delivering_buffered_messages_after_pause_and_continues_on_resume() {
     let (sink, slot) = (Rc::clone(&msgs), Rc::clone(&parser_slot));
     let parser = Rc::new(ChunkParser::new(ChunkParserOptions {
         max_message_bytes: 1000,
+        initial_limit: None,
         on_message: Box::new(move |m| {
             sink.borrow_mut().push(m);
             if sink.borrow().len() == 1 {
@@ -531,4 +533,100 @@ fn rejects_a_c0_version_other_than_3() {
             .push(Bytes::from_static(&[6]))
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------- initial limit (review-closeout D1)
+
+fn collect_with_initial(max: usize, initial: Option<usize>) -> Collected {
+    let msgs: Msgs = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&msgs);
+    let parser = Rc::new(ChunkParser::new(ChunkParserOptions {
+        max_message_bytes: max,
+        initial_limit: initial,
+        on_message: Box::new(move |m| sink.borrow_mut().push(m)),
+    }));
+    Collected { parser, msgs }
+}
+
+/// First chunk (`chunk` bytes) of a `len`-byte message; the message stays incomplete.
+fn first_chunk(csid: u8, len: u32, chunk: usize) -> Vec<u8> {
+    fmt0(csid, 0, len, 9, 1, &fill(chunk, 1), None)
+}
+
+#[test]
+fn initial_limit_caps_the_message_length_until_lifted() {
+    let c = collect_with_initial(1000, Some(300));
+    let e = c.push(fmt0(4, 0, 301, 9, 1, &[], None)).unwrap_err();
+    assert_eq!(e.message, "message length 301 exceeds limit 300");
+
+    let c = collect_with_initial(1000, Some(300));
+    c.push(fmt0(4, 0, 300, 9, 1, &fill(128, 1), None)).unwrap();
+    c.parser.lift_limit();
+    c.push(cat(&[
+        &fmt3(4, &fill(128, 1), None),
+        &fmt3(4, &fill(44, 1), None),
+    ]))
+    .unwrap();
+    assert_eq!(c.lens(), [300]);
+    // after the lift the full limit applies
+    c.push(fmt0(5, 0, 1000, 9, 1, &fill(128, 1), None)).unwrap();
+    let e = c.push(fmt0(6, 0, 1001, 9, 1, &[], None)).unwrap_err();
+    assert_eq!(e.message, "message length 1001 exceeds limit 1000");
+}
+
+#[test]
+fn initial_limit_above_max_message_bytes_is_min() {
+    let c = collect_with_initial(200, Some(65536));
+    let e = c.push(fmt0(4, 0, 201, 9, 1, &[], None)).unwrap_err();
+    assert_eq!(e.message, "message length 201 exceeds limit 200");
+}
+
+#[test]
+fn initial_limit_caps_the_incomplete_bytes_and_lift_limit_restores_two_times_max() {
+    // limit 300: two incomplete messages of 256 committed bytes each exceed it
+    let c = collect_with_initial(1000, Some(300));
+    c.push(first_chunk(4, 300, 128)).unwrap();
+    c.push(first_chunk(5, 300, 128)).unwrap();
+    assert_eq!(c.parser.buffered_bytes(), 256);
+    let e = c.push(first_chunk(6, 300, 128)).unwrap_err();
+    assert_eq!(e.message, "buffered incomplete messages exceed 300 bytes");
+
+    // after lift_limit up to 2 x max (2000) are accepted
+    let c = collect_with_initial(1000, Some(300));
+    c.push(first_chunk(4, 300, 128)).unwrap();
+    c.push(first_chunk(5, 300, 128)).unwrap();
+    c.parser.lift_limit();
+    for csid in 6..=18 {
+        c.push(first_chunk(csid, 1000, 128)).unwrap();
+    }
+    assert_eq!(c.parser.buffered_bytes(), 15 * 128);
+    let e = c.push(first_chunk(19, 1000, 128)).unwrap_err();
+    assert_eq!(e.message, "buffered incomplete messages exceed 2000 bytes");
+}
+
+#[test]
+fn none_keeps_the_limits_max_and_two_times_max() {
+    let c = collect_with_initial(1000, None);
+    for csid in 4..=18 {
+        c.push(first_chunk(csid, 1000, 128)).unwrap();
+    }
+    assert_eq!(c.parser.buffered_bytes(), 15 * 128);
+    let e = c.push(first_chunk(19, 1000, 128)).unwrap_err();
+    assert_eq!(e.message, "buffered incomplete messages exceed 2000 bytes");
+}
+
+#[test]
+fn buffered_bytes_counts_incomplete_messages_and_drops_on_completion_and_abort() {
+    let c = collect_default();
+    assert_eq!(c.parser.buffered_bytes(), 0);
+    c.push(first_chunk(4, 200, 128)).unwrap();
+    assert_eq!(c.parser.buffered_bytes(), 128);
+    c.push(first_chunk(5, 200, 128)).unwrap();
+    assert_eq!(c.parser.buffered_bytes(), 256);
+    c.push(fmt3(4, &fill(72, 1), None)).unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c.parser.buffered_bytes(), 128);
+    // Abort Message for chunk stream 5
+    c.push(fmt0(2, 0, 4, 2, 0, &u32be(5), None)).unwrap();
+    assert_eq!(c.parser.buffered_bytes(), 0);
 }
