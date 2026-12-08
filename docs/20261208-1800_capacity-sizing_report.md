@@ -152,3 +152,60 @@ stream-hour with the proxy Network Load Balancer, from the same earlier record) 
 The earlier design value (10 ladders per L4) is about 3 times below the estimate of §5 for that ladder
 (720p + 480p + 360p: about 22.6 1080p-equivalent frames/s per stream, about 28 streams per L4 at 80 %). The earlier
 $0.085 per broadcast hour is therefore an upper bound.
+
+## 9. Addendum 2026-12-09: review-closeout measurements
+
+Requirements `docs/20261208-2349_review-closeout_requirements.md` R3.1, R3.4, R3.6, R3.10; design
+`docs/20261209-0030_review-closeout_design.md` D2, D5–D7. Development host of §2, release build of the review-closeout
+branch. Raw files stayed on the host; the figures below are the full result.
+
+**Connections before admission (R3.1).** 500 connections per case, RSS above the engine baseline, per connection:
+
+| Case | Plain RTMP | RTMPS |
+|---|---|---|
+| Idle after connect | about 62 KB | about 70 KB |
+| Holding an incomplete 64 KiB message | about 131 KB | about 130 KB |
+
+Node memory term: `rtmp.maxConnections` × 130 KB, about 130 MB at the default 1000 (`docs/operations.md` §6).
+
+**FFmpeg priority on a CPU node (R3.4).** Engine and FFmpeg on 2 CPUs of different physical cores, 3 streams of the
+1080p sample, ladder 480p + 160p (`maxEncoders` 6), 15 s warm-up, 60 s hold (450 source parts per run), runs alternated.
+Lag = receive time of a `part` metadata message − its nominal end (about −34 ms is normal: a part is emitted one frame
+before its nominal end).
+
+| Variant | Source part lag p99 per run (ms) | Median p99 | Rendition 1 / 2 lag p99 (ms) | Transcoder failures | CPU used (engine + FFmpeg) |
+|---|---|---|---|---|---|
+| A, `ffmpeg` | 3.7, −0.4, 2.5 | 2.47 | 91–97 / 92–96 | 0 | about 1.25 cores |
+| B, wrapper `exec nice -n 10 ffmpeg` | 2.5, −1.4, 2.9 | 2.47 | 93–110 / 93–114 | 0 | about 1.27 cores |
+
+No improvement (threshold: 20 % lower p99), so the wrapper is not adopted. The load used about 1.26 of the 2 CPUs; an
+overloaded node was not measured. With the wrapper the FFmpeg child still died 0.02 s after `kill -9` of the engine.
+
+**Recording CPU (R3.6).** Passthrough, 20 streams of the 6 Mbit/s sample (15.3 MB/s recorded), engine on 1 CPU, plain
+HTTP to a local S3-compatible store (MinIO in Docker on other cores), 4 runs per variant, 0 upload failures and 0 drops.
+
+| Variant | Engine CPU (cores) | RSS at end (MB) |
+|---|---|---|
+| Recording on | 0.068–0.071 (mean 0.069) | 438–443 |
+| Recording off | 0.054–0.061 (mean 0.057) | 433–438 |
+
+Recording adds about 0.012 core at 15.3 MB/s, about 0.0008 core per recorded MB/s, and about 4 MB of RSS (near the run
+noise). At 75 MB/s (100 streams of 6 Mbit/s) that is about 0.06 core if linear (not measured). HTTPS to the store would
+add TLS CPU.
+
+**RTMPS handshake cost (R3.10).** Engine on 2 CPUs, `rtmps` with `proxyProtocol`, one live passthrough stream; a load
+tool sends a PROXY v1 line and one 517-byte ClientHello per connection and closes after the first server flight. The
+server negotiated TLS 1.3, X25519, `TLS_AES_256_GCM_SHA384` with both keys. Engine CPU per ClientHello at 100 per second
+for 30 s, minus the live-stream baseline:
+
+| Certificate key | CPU per ClientHello | Engine thread saturated at |
+|---|---|---|
+| RSA-2048 | 0.74 ms | about 1.7 k per second |
+| P-256 | 0.22 ms | about 7.4 k per second |
+
+RSA-2048 costs about 3.5 times as much. Stall rate: the source part lag p99 of the live stream never exceeded 500 ms,
+even with the engine thread saturated: at most about 250 ms with RSA (offered 8 k per second) and about 50 ms with
+P-256 (offered up to 16 k per second, where `rtmp.maxConnections` also rejected connections). One load-tool core sent
+about 7 k ClientHellos per second. Failed handshakes produced no log lines; only `engine_rtmp_tcp_rejected_total` grew
+once `maxConnections` was reached. With more live streams on the node the lag effect is larger (not measured).
+

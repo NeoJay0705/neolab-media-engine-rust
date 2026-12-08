@@ -1,6 +1,6 @@
 # review-closeout — design
 
-Status: DRAFT (2026-12-09). Requirements: `docs/20261208-2349_review-closeout_requirements.md` (CONFIRMED rev 4).
+Status: ACCEPTED (2026-12-09; the user asked to continue without stopping where nothing needs a decision). Requirements: `docs/20261208-2349_review-closeout_requirements.md` (CONFIRMED rev 4).
 Tasks: `docs/20261209-0030_review-closeout_tasks.md`.
 
 ## 1. Requirement corrections found while designing
