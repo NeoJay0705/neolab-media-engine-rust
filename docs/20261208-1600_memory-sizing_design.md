@@ -39,8 +39,9 @@ Scheduler level (`SchedulerConfig` with the profile in 90 kHz ticks, as `src/med
    `segment_too_long`.
 3. (c) a forward DTS step of 900 ms at every frame position of a GOP, also combined with the (b) worst x: no
    `segment_too_long`.
-4. Negative control: case (b) with `segmentTargetMs` 2000 and TD 4 returns `segment_too_long` for some x (shows the tests
-   can fail).
+4. Negative controls with `segmentTargetMs` 2000 and TD 4 (show the tests can fail): case (a) with alternating ± 1 frame
+   jitter, and case (b, GOP restarted) with a 900 ms step, each return `segment_too_long`. Case (b) alone cannot fail at 2000:
+   no x below 2 s cuts and the restarted GOP ends by 4 s − 1 frame (correction found in T1; pinned by a test).
 
 Pipeline level (the timeline applies `timestampJumpMs`): through the harness of `tests/media_timeline_pipeline.rs`, a
 forward RTMP timestamp step of 900 ms stays in the segment and one of 901 ms starts a discontinuity, with no failure.
