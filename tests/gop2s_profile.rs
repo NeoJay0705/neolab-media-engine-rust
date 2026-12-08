@@ -63,12 +63,12 @@ struct Run {
 }
 
 /// Feeds `120 s` of frames (dts = pts = index * frame duration + the steps already passed) to a scheduler with the profile
-/// (`seg_ms` is `segmentTargetMs`). `keys[i]` marks keyframes; `steps` are `(frame index, shift ticks)`. Stops at the first
+/// (`seg_ms` is `segmentTargetMs`, `part_ms` is `partTargetMs`). `keys[i]` marks keyframes; `steps` are `(frame index, shift ticks)`. Stops at the first
 /// `SEGMENT_TOO_LONG` (the caller fails the connection then).
-fn run(fps: i64, seg_ms: i64, keys: &[bool], steps: &[(i64, i64)]) -> Run {
+fn run(fps: i64, seg_ms: i64, part_ms: i64, keys: &[bool], steps: &[(i64, i64)]) -> Run {
     let dur = frame_ticks(fps);
     let s = Scheduler::new(SchedulerConfig {
-        part_target_ticks: PART_MS * TICKS_PER_MS,
+        part_target_ticks: part_ms * TICKS_PER_MS,
         segment_target_ticks: seg_ms * TICKS_PER_MS,
         max_segment_ticks: MAX_TICKS,
         now: Box::new(|| NOW),
@@ -224,7 +224,13 @@ fn r2_3_case_a_periodic_2s_keyframes_with_one_frame_jitter_never_segment_too_lon
             ("all+1".into(), Box::new(|_| 1)),
         ];
         for (name, j) in &patterns {
-            let r = run(fps, PROFILE_SEG_MS, &periodic_keys(fps, j.as_ref()), &[]);
+            let r = run(
+                fps,
+                PROFILE_SEG_MS,
+                PART_MS,
+                &periodic_keys(fps, j.as_ref()),
+                &[],
+            );
             check(&r, &format!("a {fps} fps {name}"));
             max = max.max(r.max_segment);
         }
@@ -239,10 +245,22 @@ fn r2_3_case_b_extra_keyframe_at_every_position_never_segment_too_long() {
     for fps in FPS {
         let (mut max_i, mut max_ii) = (0, 0);
         for x in 1..gop_frames(fps) {
-            let r = run(fps, PROFILE_SEG_MS, &extra_key_keys(fps, x, false), &[]);
+            let r = run(
+                fps,
+                PROFILE_SEG_MS,
+                PART_MS,
+                &extra_key_keys(fps, x, false),
+                &[],
+            );
             check(&r, &format!("b(i) {fps} fps x={x}"));
             max_i = max_i.max(r.max_segment);
-            let r = run(fps, PROFILE_SEG_MS, &extra_key_keys(fps, x, true), &[]);
+            let r = run(
+                fps,
+                PROFILE_SEG_MS,
+                PART_MS,
+                &extra_key_keys(fps, x, true),
+                &[],
+            );
             check(&r, &format!("b(ii) {fps} fps x={x}"));
             max_ii = max_ii.max(r.max_segment);
         }
@@ -266,6 +284,7 @@ fn r2_3_case_c_forward_900ms_step_at_every_gop_position_never_segment_too_long()
             let r = run(
                 fps,
                 PROFILE_SEG_MS,
+                PART_MS,
                 &keys,
                 &[(EVENT_GOP * g + p, STEP_TICKS)],
             );
@@ -287,7 +306,7 @@ fn r2_3_case_c_step_combined_with_case_b_ii_at_the_worst_x_never_segment_too_lon
         let mut max = 0;
         let keys = extra_key_keys(fps, x, true);
         for p in (EVENT_GOP * g + 1)..=(EVENT_GOP * g + x + g) {
-            let r = run(fps, PROFILE_SEG_MS, &keys, &[(p, STEP_TICKS)]);
+            let r = run(fps, PROFILE_SEG_MS, PART_MS, &keys, &[(p, STEP_TICKS)]);
             check(&r, &format!("b(ii)+c {fps} fps x={x} step at {p}"));
             max = max.max(r.max_segment);
         }
@@ -308,7 +327,7 @@ fn r2_3_case_d_literal_b_ii_with_segment_target_2000_does_not_fail() {
     for fps in FPS {
         let mut max = 0;
         for x in 1..gop_frames(fps) {
-            let r = run(fps, 2000, &extra_key_keys(fps, x, true), &[]);
+            let r = run(fps, 2000, PART_MS, &extra_key_keys(fps, x, true), &[]);
             assert_eq!(r.too_long, None, "{fps} fps x={x}");
             max = max.max(r.max_segment);
         }
@@ -328,13 +347,124 @@ fn r2_3_case_d2_negative_control_case_a_with_segment_target_2000_fails() {
     let alt = |k: i64| if k % 2 == 0 { 1 } else { -1 };
     for fps in FPS {
         let keys = periodic_keys(fps, &alt);
-        let r = run(fps, 2000, &keys, &[]);
+        let r = run(fps, 2000, PART_MS, &keys, &[]);
         println!(
             "case d2: {fps} fps seg 2000 fails at frame {:?}",
             r.too_long
         );
         assert!(r.too_long.is_some(), "{fps} fps");
-        check(&run(fps, PROFILE_SEG_MS, &keys, &[]), "profile control");
+        check(
+            &run(fps, PROFILE_SEG_MS, PART_MS, &keys, &[]),
+            "profile control",
+        );
+    }
+}
+
+/// `extra_key_keys(.., restart = true)` with every keyframe after the extra one (the restarted GOP's) moved by `jitter`
+/// frames (the extra keyframe itself stays at the worst x).
+fn restarted_keys_jittered(fps: i64, x: i64, jitter: i64) -> Vec<bool> {
+    let mut keys = extra_key_keys(fps, x, true);
+    if jitter != 0 {
+        let at = (EVENT_GOP * gop_frames(fps) + x) as usize;
+        let later: Vec<usize> = (at + 1..keys.len()).filter(|&p| keys[p]).collect();
+        for &p in &later {
+            keys[p] = false;
+        }
+        for p in later {
+            if let Some(k) = keys.get_mut((p as i64 + jitter) as usize) {
+                *k = true;
+            }
+        }
+    }
+    keys
+}
+
+/// Extra shift (ticks) that makes the whole frame-to-frame delta of the step frame `delta_ms` (shift = delta - frame).
+fn shift_for_delta(fps: i64, delta_ms: i64) -> i64 {
+    delta_ms * TICKS_PER_MS - frame_ticks(fps)
+}
+
+/// Case b(ii) at the worst x with one forward step of `shift` extra ticks at every frame position from the start of the
+/// segment containing x (the keyframe at the event GOP start) through the keyframe that ends it (position x + GOP + jitter).
+/// Returns the longest completed segment over all positions and the failing positions.
+fn step_sweep(fps: i64, part_ms: i64, shift: i64, jitter: i64) -> (i64, Vec<i64>) {
+    let g = gop_frames(fps);
+    let x = worst_x(fps, PROFILE_SEG_MS);
+    let keys = restarted_keys_jittered(fps, x, jitter);
+    let (mut max, mut failing) = (0, Vec::new());
+    for p in (EVENT_GOP * g + 1)..=(EVENT_GOP * g + x + g + jitter) {
+        let r = run(fps, PROFILE_SEG_MS, part_ms, &keys, &[(p, shift)]);
+        if r.too_long.is_some() {
+            failing.push(p);
+        } else {
+            assert!(
+                r.segments > 0,
+                "{fps} fps step at {p}: no completed segment"
+            );
+            max = max.max(r.max_segment);
+        }
+    }
+    (max, failing)
+}
+
+/// R2.3 case (c) combined with (b)(ii) at the worst x, with the step sizes that matter for the scheduler's frame-duration
+/// rule (a frame-to-frame gap <= partTargetMs counts as the frame duration, so a step with a delta <= 500 ms can lengthen
+/// the worst segment by about twice its size): at every frame position from the segment start through the ending keyframe,
+/// (i) an extra shift of 900 ms (delta > 500: falls back to the last duration), (ii) an extra shift such that the
+/// frame-to-frame delta is exactly 500 ms, (iii) both again with the restarted GOP's keyframes moved by +1 frame.
+/// Never `segment_too_long`, every segment <= 4 s; the maxima are printed.
+#[test]
+fn r2_3_case_c_step_sizes_incl_part_target_delta_with_b_ii_worst_x_never_segment_too_long() {
+    for fps in FPS {
+        let x = worst_x(fps, PROFILE_SEG_MS);
+        let variants: [(&str, i64, i64); 4] = [
+            ("(i) 900 ms shift", STEP_TICKS, 0),
+            ("(ii) 500 ms delta", shift_for_delta(fps, PART_MS), 0),
+            ("(iii) 900 ms shift, keys +1", STEP_TICKS, 1),
+            (
+                "(iii) 500 ms delta, keys +1",
+                shift_for_delta(fps, PART_MS),
+                1,
+            ),
+        ];
+        for (name, shift, jitter) in variants {
+            let (max, failing) = step_sweep(fps, PART_MS, shift, jitter);
+            println!(
+                "case b(ii)+c {name}: {fps} fps worst x={x} max segment {:.4} s, failing positions {failing:?}",
+                secs(max)
+            );
+            assert!(
+                failing.is_empty(),
+                "{name} {fps} fps: segment_too_long at {failing:?}"
+            );
+            assert!(
+                max <= MAX_TICKS,
+                "{name} {fps} fps: segment of {:.4} s",
+                secs(max)
+            );
+        }
+    }
+}
+
+/// Negative control for the test above: with partTargetMs 600 (instead of 500) a step whose frame-to-frame delta is exactly
+/// 600 ms counts as the frame duration and gives `segment_too_long` for at least one position (case b(ii), worst x) at 30
+/// and 60 fps; at 10 and 15 fps no position fails (the frame-rate-dependent margin: the worst segment stays <= 4 s), which
+/// is asserted too. Shows the profile must keep partTargetMs at 500.
+#[test]
+fn r2_3_case_c_negative_control_part_target_600_with_600ms_delta_fails() {
+    let mut results = Vec::new();
+    for fps in FPS {
+        let (_, failing) = step_sweep(fps, 600, shift_for_delta(fps, 600), 0);
+        println!(
+            "case b(ii)+c, partTargetMs 600, 600 ms delta: {fps} fps failing positions {failing:?}"
+        );
+        results.push((fps, failing));
+    }
+    // Observed, not weakened silently: the worst non-closing frame (the one before the ending keyframe, step on it) checks
+    // since_segment + 600 ms against 4 s: 3.9 s at 10 fps and exactly 4.0 s (not greater) at 15 fps, so those do not fail;
+    // at 30 and 60 fps it exceeds 4 s (the failing positions are printed).
+    for (fps, failing) in &results {
+        assert_eq!(!failing.is_empty(), *fps >= 30, "{fps} fps: {results:?}");
     }
 }
 
@@ -352,9 +482,15 @@ fn r2_3_case_d3_negative_control_b_ii_with_step_and_segment_target_2000_fails_fo
         let g = gop_frames(fps);
         let failing: Vec<i64> = (1..g)
             .filter(|&x| {
-                run(fps, 2000, &extra_key_keys(fps, x, true), &step_after(g, x))
-                    .too_long
-                    .is_some()
+                run(
+                    fps,
+                    2000,
+                    PART_MS,
+                    &extra_key_keys(fps, x, true),
+                    &step_after(g, x),
+                )
+                .too_long
+                .is_some()
             })
             .collect();
         println!("case d3: {fps} fps seg 2000 failing x: {failing:?}");
@@ -364,6 +500,7 @@ fn r2_3_case_d3_negative_control_b_ii_with_step_and_segment_target_2000_fails_fo
                 &run(
                     fps,
                     PROFILE_SEG_MS,
+                    PART_MS,
                     &extra_key_keys(fps, x, true),
                     &step_after(g, x),
                 ),

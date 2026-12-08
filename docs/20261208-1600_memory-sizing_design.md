@@ -10,18 +10,23 @@ No engine code changes (R2.4); the work is one test file, `docs/operations.md`, 
 | `hls.maxSegmentDurationSec` (TD) | 4 | 12 |
 | `hls.segmentTargetMs` | 1000 | 2000 |
 | `rtmp.timestampJumpMs` | 900 | `min(5000, TD × 500)` |
+| `hls.partTargetMs` | 500 (kept; required) | 500 |
 
 All other keys stay at their defaults (`partTargetMs` 500, `holdTimeoutMs` = 3 × TD = 12 s, `extraWindowSegments` 0). Config
 constraints: `partTargetMs` ≤ `segmentTargetMs` (500 ≤ 1000), TD ≥ `segmentTargetMs` / 1000, tolerance (100) <
 `timestampJumpMs` < TD × 1000 (`src/config.rs:1026-1033,1068`).
 
 Bound, with cut threshold T = `segmentTargetMs` − f/2 (f = frame duration) and the close rule of requirements F3:
-- (a) Periodic 2 s keyframes, ± 1 frame: every keyframe is ≥ T after the segment start, so segments are 2 s ± f.
+- (a) Periodic 2 s keyframes, ± 1 frame: every keyframe is ≥ T after the segment start, so segments are 2 s ± 2f.
 - (b) Extra keyframe at x in a GOP: x ≥ T cuts. x < T does not cut; the next keyframe comes at 2000 (period kept) or x + 2000 ± f
   (GOP restarted, as x264 does after an IDR). Worst segment < T + 2000 + f = 3000 + f/2.
 - (c) Forward step ≤ 900 ms inside a segment lengthens it by at most 900 ms. The worst of (b) and (c) together is
   3000 + f/2 + 900 < 4000 for f ≤ 100 ms (≥ 10 fps), so each case alone and their combination stay below TD.
-- A step > 900 ms starts a discontinuity; the next keyframe then comes within 2000 + f < 4000 (`scheduler.rs:307`).
+- A step > 900 ms starts a discontinuity; the timeline inserts `range_gap_ms` = `partTargetMs` (`src/media/timeline.rs:186`,
+  `src/media/pipeline.rs:344`), so the wait checked at `scheduler.rs:307` is at most 500 + 2000 + 2f < 4000.
+- A frame-to-frame gap ≤ `partTargetMs` counts as the frame duration (`scheduler.rs:262-267`), so a forward step below 500 ms
+  on the last frame before the ending keyframe adds up to twice its size: worst x + 2000 + 2 × 500 < 4000 − 1.5f. The profile
+  therefore keeps `partTargetMs` at 500; a larger value (allowed up to `segmentTargetMs`) breaks the bound (review T4, finding 2).
 
 Why `segmentTargetMs` 1000 and not 2000: with 2000, T ≈ 2000 − f/2, so a keyframe 1 frame early does not cut and the next
 segment is ≈ 4000 + f, which is closed (the requirements review, finding 1). With 1000, a clean 2 s GOP still gives 2 s
