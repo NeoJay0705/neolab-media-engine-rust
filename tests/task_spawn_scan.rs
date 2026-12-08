@@ -1,13 +1,18 @@
 //! R1.3 (design D3) lint: engine tasks start through `task::spawn` (panic guard); `spawn_local(`, `spawn_local::<`,
-//! `tokio::spawn(` and `spawn_blocking(` may appear only in `src/task.rs` (text after `//` on a line is ignored).
+//! `spawn_blocking(`, `spawn_blocking::<`, `tokio::spawn(`, `tokio::spawn::<`, `tokio::task::spawn(` and
+//! `tokio::task::spawn::<` may appear only in `src/task.rs` (text after `//` on a line is ignored).
 
 use std::path::{Path, PathBuf};
 
-const FORBIDDEN: [&str; 4] = [
+const FORBIDDEN: [&str; 8] = [
     "spawn_local(",
     "spawn_local::<",
     "tokio::spawn(",
+    "tokio::spawn::<",
+    "tokio::task::spawn(",
+    "tokio::task::spawn::<",
     "spawn_blocking(",
+    "spawn_blocking::<",
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

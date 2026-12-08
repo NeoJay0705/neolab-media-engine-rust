@@ -89,7 +89,7 @@ pub struct TranscoderDeps {
     pub probe: Rc<dyn ProbeRequester>,
     /// §5 metrics.
     pub hooks: Option<TranscodeHooks>,
-    /// Monotonic milliseconds for the restart back-off `not_before` (R1.7); default: [`mono_clock`]. Differences only.
+    /// Monotonic milliseconds for the restart back-off `not_before` (R1.7); default: [`mono_clock`]. Differences only. Also passed to the sessions it spawns.
     pub mono: Option<MonoClock>,
     /// Starts a session (default: the FFmpeg process).
     pub start_session: Option<StartSession>,

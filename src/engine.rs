@@ -212,7 +212,11 @@ impl Engine {
         crate::task::spawn(async move {
             let result = self.shutdown_steps().await;
             // The steps are done: from here `log::exit` (log flush ≤ 1 s) ends the process; the watchdog must not fire.
-            watchdog.cancel();
+            if !watchdog.cancel() {
+                // The deadline passed first: the watchdog logs `shutdown deadline exceeded` and exits 1. Neither exit
+                // code 0 nor another log line may race with it, so this task just waits for the process to end.
+                std::future::pending::<()>().await;
+            }
             match result {
                 Ok(()) => log::exit(0),
                 Err(e) => {
@@ -744,7 +748,7 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
 
 /// Budget of the shutdown steps in ms: the recorder flush (only when recording storage is configured) + 2 × the flush
 /// timeout (metadata, events) + 2000 ms (listener close 1 s, margin 1 s). The watchdog's own `log::exit(1)` (log flush up
-/// to 1 s) comes on top, so the process ends within the budget + 3 s.
+/// to 1 s) comes on top, so the process ends within the steps' timeouts + 3 s (the budget + 1 s).
 fn shutdown_budget_ms(recording_flush_timeout_ms: Option<u64>, flush_timeout_ms: u64) -> u64 {
     recording_flush_timeout_ms
         .unwrap_or(0)
