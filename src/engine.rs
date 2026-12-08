@@ -208,9 +208,12 @@ impl Engine {
         self.logger.info("engine stopping", &[]);
         self.probe.stop(); // main.ts:151
         // R1.9 (design D9): ends the process when an await below never finishes (a peer that stops reading).
-        let _ = crate::watchdog::start_engine_shutdown_watchdog(self.shutdown_budget());
+        let watchdog = crate::watchdog::start_engine_shutdown_watchdog(self.shutdown_budget());
         crate::task::spawn(async move {
-            match self.shutdown_steps().await {
+            let result = self.shutdown_steps().await;
+            // The steps are done: from here `log::exit` (log flush ≤ 1 s) ends the process; the watchdog must not fire.
+            watchdog.cancel();
+            match result {
                 Ok(()) => log::exit(0),
                 Err(e) => {
                     self.logger.error("shutdown failed", &[("error", json!(e))]);
@@ -220,20 +223,17 @@ impl Engine {
         });
     }
 
-    /// Time the shutdown may take: the recorder flush (when recording is configured) + 2 × the flush timeout
-    /// (metadata, events) + 3000 ms (listener close 1 s, log flush 1 s, margin 1 s).
+    /// Time the shutdown steps may take (see [`shutdown_budget_ms`]).
     fn shutdown_budget(&self) -> std::time::Duration {
         let sd = &self.config.shutdown;
-        let recording = if self.config.recording.storage.is_some() {
-            sd.recording_flush_timeout_ms
-        } else {
-            0
-        };
-        std::time::Duration::from_millis(
-            recording
-                .saturating_add(sd.flush_timeout_ms.saturating_mul(2))
-                .saturating_add(3000),
-        )
+        std::time::Duration::from_millis(shutdown_budget_ms(
+            self.config
+                .recording
+                .storage
+                .is_some()
+                .then_some(sd.recording_flush_timeout_ms),
+            sd.flush_timeout_ms,
+        ))
     }
 
     /// The `try` block of `closing`. The close calls cannot fail here, so the `Err` arm is the shape of Node's `catch`.
@@ -740,4 +740,36 @@ pub async fn run(config: Config, config_path: &str) -> Result<(), String> {
 
     events.start();
     Ok(())
+}
+
+/// Budget of the shutdown steps in ms: the recorder flush (only when recording storage is configured) + 2 × the flush
+/// timeout (metadata, events) + 2000 ms (listener close 1 s, margin 1 s). The watchdog's own `log::exit(1)` (log flush up
+/// to 1 s) comes on top, so the process ends within the budget + 3 s.
+fn shutdown_budget_ms(recording_flush_timeout_ms: Option<u64>, flush_timeout_ms: u64) -> u64 {
+    recording_flush_timeout_ms
+        .unwrap_or(0)
+        .saturating_add(flush_timeout_ms.saturating_mul(2))
+        .saturating_add(2000)
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::shutdown_budget_ms;
+
+    #[test]
+    fn budget_without_recording_is_two_flush_timeouts_plus_2s() {
+        assert_eq!(shutdown_budget_ms(None, 5000), 12_000);
+        assert_eq!(shutdown_budget_ms(None, 0), 2000);
+    }
+
+    #[test]
+    fn budget_with_recording_adds_the_recording_flush_timeout() {
+        assert_eq!(shutdown_budget_ms(Some(10_000), 5000), 22_000);
+        assert_eq!(shutdown_budget_ms(Some(0), 1000), 4000);
+    }
+
+    #[test]
+    fn budget_saturates() {
+        assert_eq!(shutdown_budget_ms(Some(u64::MAX), u64::MAX), u64::MAX);
+    }
 }

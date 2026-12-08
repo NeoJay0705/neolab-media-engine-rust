@@ -925,7 +925,7 @@ impl Inner {
             end_grace_ms: None,
             kill_grace_ms: None,
             env: None,
-            mono: None,
+            mono: Some(Rc::clone(&self.mono)),
         };
         *self.run.borrow_mut() = Some(Rc::clone(&run));
         if p.restart {

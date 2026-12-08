@@ -208,7 +208,14 @@ fn move_above(fd: OwnedFd, min: RawFd) -> io::Result<OwnedFd> {
 pub(crate) fn die_with_parent(parent_pid: libc::pid_t) -> io::Result<()> {
     // SAFETY: plain prctl / getppid calls without pointers.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) < 0 {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) < 0
+        {
             return Err(io::Error::last_os_error());
         }
         if libc::getppid() != parent_pid {

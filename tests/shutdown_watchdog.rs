@@ -127,8 +127,6 @@ fn a_normal_sigterm_exits_0_without_the_deadline_line() {
             break;
         }
     }
-    // The signal handlers are installed right after the last `listening` line; a SIGTERM before that kills the process.
-    std::thread::sleep(Duration::from_millis(300));
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut out, &mut rest).unwrap();

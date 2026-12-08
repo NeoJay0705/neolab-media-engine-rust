@@ -1,7 +1,14 @@
-//! R1.3 (design D3) lint: engine tasks start through `task::spawn` (panic guard); `spawn_local(` may appear only in
-//! `src/task.rs`.
+//! R1.3 (design D3) lint: engine tasks start through `task::spawn` (panic guard); `spawn_local(`, `spawn_local::<`,
+//! `tokio::spawn(` and `spawn_blocking(` may appear only in `src/task.rs` (text after `//` on a line is ignored).
 
 use std::path::{Path, PathBuf};
+
+const FORBIDDEN: [&str; 4] = [
+    "spawn_local(",
+    "spawn_local::<",
+    "tokio::spawn(",
+    "spawn_blocking(",
+];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
@@ -15,7 +22,7 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn spawn_local_only_in_task_module() {
+fn spawns_only_in_task_module() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rs_files(&src, &mut files);
@@ -30,7 +37,8 @@ fn spawn_local_only_in_task_module() {
             continue;
         }
         for (i, line) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
-            if line.contains("spawn_local(") {
+            let code = line.split("//").next().unwrap_or("");
+            if FORBIDDEN.iter().any(|p| code.contains(p)) {
                 bad.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
             }
         }

@@ -409,12 +409,16 @@ fn frame(i: u64) -> OutputVideoFrame {
     }
 }
 
-/// An encoder that is silent on every output while the input is fed is a stall after `stallTimeoutMs` of monotonic time. The
-/// session runs on the real clock (a real child); the monotonic fake follows it and the wall fake steps by `jump`.
+/// An encoder that is silent on every output while the input is fed is a stall after `stallTimeoutMs` of monotonic time.
+/// The session runs with a real child and real timers, but the monotonic clock it is given is a controllable fake:
+/// 1. the fake stands still while more than twice `stallTimeoutMs` of real time passes with the input fed: no stall (a
+///    session that read the wall clock / `SystemTime` would fail here);
+/// 2. the fake advances past `stallTimeoutMs` with the input fed: the stall failure fires (kind `Stall`).
+///
+/// The wall-clock step `jump` is applied in between; nothing in the session may notice it.
 async fn session_stall(jump: i64) {
     run(20_000, async move {
-        let t0 = Instant::now();
-        let c = TokioClocks::new();
+        let c = Clocks::new();
         let failed = Rc::new(Failed::default());
         let stall_ms = 500u64;
         let session = FfmpegSession::new(
@@ -422,22 +426,42 @@ async fn session_stall(jump: i64) {
             Rc::new(Handlers(Rc::clone(&failed))),
         )
         .expect("a session");
+        let t0 = Instant::now();
         let mut i = 0;
         let mut stepped = false;
-        while failed.0.borrow().is_none() && t0.elapsed() < Duration::from_secs(8) {
+        // Phase 1: real time passes (> 2 x stallTimeoutMs, several check intervals), the monotonic clock stands still.
+        while t0.elapsed() < Duration::from_millis(2 * stall_ms + 400) {
             session.write_video(frame(i)).unwrap();
             real_sleep(40).await;
             i += 1;
             if !stepped && t0.elapsed() >= Duration::from_millis(150) {
-                c.step_wall(jump); // the wall clock steps; nothing in the session may notice
+                c.step_wall(jump);
                 stepped = true;
             }
+            assert!(
+                failed.0.borrow().is_none(),
+                "failed without monotonic time: {:?}",
+                failed.0.borrow()
+            );
         }
+        // Phase 2: monotonic time passes while the input is fed (the input must not look idle: steps below 1 s).
+        c.set(300);
+        session.write_video(frame(i)).unwrap();
+        c.set(stall_ms as i64 + 100);
+        session.write_video(frame(i + 1)).unwrap();
+        wait_until(
+            || failed.0.borrow().is_some(),
+            5000,
+            "the stall failure after monotonic time passed",
+        )
+        .await;
         let f = failed.0.borrow().clone().expect("a stall failure");
         assert_eq!(f.kind, SessionFailureKind::Stall);
-        let at = t0.elapsed().as_millis() as u64;
-        assert!(at >= stall_ms, "stall after {at} ms, before stallTimeoutMs");
-        assert!(at < 3000, "stall only after {at} ms: the step delayed it");
+        assert!(
+            f.detail.contains("for 600 ms"),
+            "the stall is measured on the monotonic clock: {}",
+            f.detail
+        );
         let pid = session.pid();
         session.close();
         if let Some(pid) = pid {
@@ -550,7 +574,8 @@ async fn metadata_watchdog_is_monotonic_wall_clock_steps_backward() {
 
 // ---------------------------------------------------------------- connection durationMs
 
-/// `durationMs` of the close line is the monotonic duration; `startedAt` stays a wall-clock value.
+/// `durationMs` of the close line is the monotonic duration (2500 ms); `startedAt` of the snapshot stays the injected
+/// wall-clock value.
 async fn connection_duration(jump: i64) {
     run(10_000, async move {
         let c = Clocks::new();
@@ -573,9 +598,21 @@ async fn connection_duration(jump: i64) {
             "publish start",
         )
         .await;
+        // `startedAt` is the wall clock at the connectionId assignment (kept for timestamps), not a monotonic value
+        let started_at = WALL_BASE + 1_000;
+        let snapshots = engine.server.list();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].started_at, started_at);
         c.set(1_000 + 2_500);
         c.step_wall(jump); // the wall clock steps while the connection lives
         real_sleep(50).await;
+        let snapshots = engine.server.list();
+        assert_eq!(snapshots[0].started_at, started_at, "startedAt is fixed");
+        assert_ne!(
+            (c.wall_clock())(),
+            started_at + 2_500,
+            "the wall clock really stepped"
+        );
         a.destroy();
         let line = wait_for(|| engine.first_closed_log(), 10000, "close line").await;
         assert_eq!(line["reason"], "disconnected");
@@ -593,4 +630,35 @@ async fn connection_duration_ms_is_monotonic_wall_clock_steps_forward() {
 #[tokio::test]
 async fn connection_duration_ms_is_monotonic_wall_clock_steps_backward() {
     connection_duration(-HOUR).await;
+}
+
+// ---------------------------------------------------------------- mono_clock origin (per instance)
+
+/// Two runtimes one after the other in one process: each `mono_clock()` starts at 0 on its own runtime's paused clock. The
+/// first runtime is 2 h ahead when its clock is created; a process-wide origin would then lie in the future of the second
+/// runtime's clock, which would read 0 until it caught up.
+#[test]
+fn mono_clock_origin_is_per_instance_across_runtimes() {
+    let paused = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let first = paused();
+    first.block_on(async {
+        tokio::time::advance(Duration::from_secs(2 * 3600)).await;
+        let c = neolab_media_engine::log::mono_clock();
+        assert_eq!(c(), 0, "starts at 0 whatever time already passed");
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert_eq!(c(), 10);
+    });
+    let second = paused();
+    second.block_on(async {
+        let c = neolab_media_engine::log::mono_clock();
+        assert_eq!(c(), 0, "a fresh clock starts at 0");
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        assert_eq!(c(), 1500);
+    });
 }
