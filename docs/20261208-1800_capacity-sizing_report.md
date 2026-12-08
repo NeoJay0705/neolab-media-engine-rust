@@ -120,3 +120,35 @@ Break-even with the smallest unit: one `g2-standard-4` costs as much as 8.4 `t2d
 2. The x264 speed of a `t2d` vCPU and the real L4 capacity: one run each on the target region with the load tool.
 3. Mumbai: confirm the Milan discount is a list price in the console and check RTT from the publishers.
 4. Image quality NVENC vs x264 at the ladder bitrates (not measured).
+
+## 8. Comparison with Google Live Stream API
+
+Earlier record: `nex-stream` repository, `docs/stream-platform_cdn-selection_comparison.md` §6 and §10 (2026-12-05):
+Live Stream API $1.03–1.97 per broadcast hour by region; own GPU transcoding $0.085 per broadcast hour, based on a
+design value of 10 ladders per L4 (unmeasured) and a 720p/480p/360p ladder.
+
+Re-checked on 2026-12-08 on `cloud.google.com/livestream/pricing` (on-demand, per channel-hour). The API has no
+passthrough, so the 1080p rendition is an HD output; 480p and 160p are SD outputs; input tier HD H.264.
+
+| Region | Input HD | Output HD | Output SD | Channel 1080p + 480p + 160p |
+|---|---|---|---|---|
+| asia-southeast1 | 0.27 | 0.86 | 0.42 | **1.97** |
+| asia-east1 | 0.18 | 0.59 | 0.29 | **1.35** |
+| asia-south1 | 0.25 | 0.75 | 0.39 | 1.78 |
+| us-central1 | 0.14 | 0.45 | 0.22 | 1.03 |
+
+A channel is billed while active, also without input, with a 10-minute minimum.
+
+| Per stream-hour, Singapore | Transcoding | Ratio to Live Stream API |
+|---|---|---|
+| Live Stream API | 1.97 | 1 |
+| Own, `t2d-standard-2` (3 streams) | 0.035 | about 1/56 |
+| Own, `g2-standard-4` full (about 50 streams) | 0.017 | about 1/115 |
+
+Costs both setups share or nearly share are not in the table: segment writes to Cloud Storage (the API also writes
+its output to a bucket), storage, delivery. Own setup only: RTMP load balancer data processing (about $0.02 per
+stream-hour with the proxy Network Load Balancer, from the same earlier record) and operations staff.
+
+The earlier design value (10 ladders per L4) is about 3 times below the estimate of §5 for that ladder
+(720p + 480p + 360p: about 22.6 1080p-equivalent frames/s per stream, about 28 streams per L4 at 80 %). The earlier
+$0.085 per broadcast hour is therefore an upper bound.
