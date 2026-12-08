@@ -1,6 +1,6 @@
 # review-closeout — remaining review items (requirements)
 
-Status: DRAFT rev 4 (third read-only review applied, §6), waiting for user confirmation (2026-12-08).
+Status: CONFIRMED rev 4 (user, 2026-12-08; third read-only review applied, §6).
 Source: `docs/20261207-2237_engine-review_findings.md`, every item not covered by reliability-fixes (R1) or
 memory-sizing (R2). Deployment context (`docs/20261208-1800_capacity-sizing_report.md` and the application repository
 `nex-stream`):
