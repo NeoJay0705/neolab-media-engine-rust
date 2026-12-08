@@ -1,6 +1,6 @@
 # memory-sizing (R2) — Design
 
-Status: DRAFT for implementation. Requirements: `docs/20261208-1500_memory-sizing_requirements.md` (CONFIRMED).
+Status: DONE (all tasks accepted, 2026-12-08). Requirements: `docs/20261208-1500_memory-sizing_requirements.md` (CONFIRMED).
 No engine code changes (R2.4); the work is one test file, `docs/operations.md`, and an end-to-end check of the release binary.
 
 ## D1 GOP 2 s profile (R2.3)
@@ -12,7 +12,7 @@ No engine code changes (R2.4); the work is one test file, `docs/operations.md`, 
 | `rtmp.timestampJumpMs` | 900 | `min(5000, TD × 500)` |
 | `hls.partTargetMs` | 500 (kept; required) | 500 |
 
-All other keys stay at their defaults (`partTargetMs` 500, `holdTimeoutMs` = 3 × TD = 12 s, `extraWindowSegments` 0). Config
+All other keys stay at their defaults (`timestampToleranceMs` 100, `holdTimeoutMs` = 3 × TD = 12 s, `extraWindowSegments` 0). Config
 constraints: `partTargetMs` ≤ `segmentTargetMs` (500 ≤ 1000), TD ≥ `segmentTargetMs` / 1000, tolerance (100) <
 `timestampJumpMs` < TD × 1000 (`src/config.rs:1026-1033,1068`).
 
@@ -25,7 +25,7 @@ Bound, with cut threshold T = `segmentTargetMs` − f/2 (f = frame duration) and
 - A step > 900 ms starts a discontinuity; the timeline inserts `range_gap_ms` = `partTargetMs` (`src/media/timeline.rs:186`,
   `src/media/pipeline.rs:344`), so the wait checked at `scheduler.rs:307` is at most 500 + 2000 + 2f < 4000.
 - A frame-to-frame gap ≤ `partTargetMs` counts as the frame duration (`scheduler.rs:262-267`), so a forward step below 500 ms
-  on the last frame before the ending keyframe adds up to twice its size: worst x + 2000 + 2 × 500 < 4000 − 1.5f. The profile
+  on the last frame before the ending keyframe adds up to twice its size: worst x + 2000 + (500 − f) + 500 < 4000 − 1.5f. The profile
   therefore keeps `partTargetMs` at 500; a larger value (allowed up to `segmentTargetMs`) breaks the bound (review T4, finding 2).
 
 Why `segmentTargetMs` 1000 and not 2000: with 2000, T ≈ 2000 − f/2, so a keyframe 1 frame early does not cut and the next
@@ -50,6 +50,10 @@ Scheduler level (`SchedulerConfig` with the profile in 90 kHz ticks, as `src/med
 
 Pipeline level (the timeline applies `timestampJumpMs`): through the harness of `tests/media_timeline_pipeline.rs`, a
 forward RTMP timestamp step of 900 ms stays in the segment and one of 901 ms starts a discontinuity, with no failure.
+
+Added in T5 (review): case (c) also with a 500 ms frame-to-frame step and with +1 frame keyframe jitter, combined with case
+(b) at the worst x; negative control with `partTargetMs` 600 and a 600 ms step (fails at 30 and 60 fps; at 10 and 15 fps the
+arithmetic stays ≤ 4 s).
 
 Config: the profile keys over `config.example.json` load without problems.
 
