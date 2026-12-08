@@ -166,7 +166,8 @@ branch. Raw files stayed on the host; the figures below are the full result.
 | Idle after connect | about 62 KB | about 70 KB |
 | Holding an incomplete 64 KiB message | about 131 KB | about 130 KB |
 
-Node memory term: `rtmp.maxConnections` × 130 KB, about 130 MB at the default 1000 (`docs/operations.md` §6).
+A client that raises its chunk size can keep one more unparsed chunk of up to 64 KiB (not measured). Node memory term:
+`rtmp.maxConnections` × about 200 KB, about 200 MB at the default 1000 (`docs/operations.md` §6).
 
 **FFmpeg priority on a CPU node (R3.4).** Engine and FFmpeg on 2 CPUs of different physical cores, 3 streams of the
 1080p sample, ladder 480p + 160p (`maxEncoders` 6), 15 s warm-up, 60 s hold (450 source parts per run), runs alternated.
@@ -206,6 +207,6 @@ for 30 s, minus the live-stream baseline:
 RSA-2048 costs about 3.5 times as much. Stall rate: the source part lag p99 of the live stream never exceeded 500 ms,
 even with the engine thread saturated: at most about 250 ms with RSA (offered 8 k per second) and about 50 ms with
 P-256 (offered up to 16 k per second, where `rtmp.maxConnections` also rejected connections). One load-tool core sent
-about 7 k ClientHellos per second. Failed handshakes produced no log lines; only `engine_rtmp_tcp_rejected_total` grew
+about 7 k ClientHellos per second. Failed handshakes produced no log lines at the default `info` level (they are logged at `debug`); only `engine_rtmp_tcp_rejected_total` grew
 once `maxConnections` was reached. With more live streams on the node the lag effect is larger (not measured).
 
