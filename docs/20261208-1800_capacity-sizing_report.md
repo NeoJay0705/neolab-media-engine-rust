@@ -1,0 +1,122 @@
+# capacity-sizing — per-stream resources and GCP cost estimate (report)
+
+Status: estimate for decision, 2026-12-08. Not a requirement. Engine commit measured: `12c65fd` (release build).
+Related: `docs/operations.md` §6 (memory rule), `docs/20261205-1142_rust-port_M3-transcode_report.md` (earlier load test),
+`docs/20261207-2237_engine-review_findings.md` I-1, I-4..I-9, D-6.
+
+## 1. Inputs (from the user)
+
+| Item | Value |
+|---|---|
+| Source | H.264 1080p30, 6 Mbit/s, GOP 2 s (OBS / PRISM); some sources may be 720p30 |
+| Ladder (returned by the admission hook) | 480p and 160p, 30 fps; the source rendition is passed through, not re-encoded |
+| Pull | each stream is pulled by 1–2 Shields; viewers are served by the Shield and the CDN |
+| Recording | on |
+| Profile | GOP 2 s profile (`docs/operations.md` §7): TD 4, `segmentTargetMs` 1000 |
+| Cloud | GCP; Southeast Asia or a nearby cheap region; scale out in the smallest unit to avoid idle capacity |
+
+The ladder bitrates are a hook decision, not derived from the source. Assumed here: 480p 1.2 Mbit/s, 160p 0.3 Mbit/s.
+The engine skips ladder entries whose height is not below the source height (`src/transcode/plan.rs`).
+
+## 2. Measurement on the development host
+
+Host: AMD Ryzen 7 3700X (Zen 2, 8 cores / 16 threads), RTX 5060 Ti, FFmpeg 6.1.1. Engine, FFmpeg children and the
+publishers (`-c copy`) share the host; no pinning. 30 s window after 12 s warm-up. CPU is in cores of one hardware
+thread (process `utime + stime`). Samples: 1080p30 6.1 Mbit/s (load-test sample), 720p30 3.7 Mbit/s (x264 re-encode of
+it, GOP 2 s).
+
+| Case | Streams | FFmpeg CPU per stream | Engine CPU | FFmpeg RSS per stream | Engine RSS | Result |
+|---|---|---|---|---|---|---|
+| CPU, 1080p source | 1 / 2 | 0.58 / 0.61 | ≤ 0.016 | 100 MB | 34 / 62 MB | ok |
+| CPU, 1080p source | 14 | 0.76 (10.6 of 16 threads) | 0.13 | 99 MB | 385 MB | ok |
+| CPU, 1080p source | 17 | 0.75 (12.7 of 16 threads) | 0.19 | 99 MB | 476 MB | 4 transcoder sessions failed |
+| CPU, 720p source | 1 / 2 | 0.40 / 0.42 | ≤ 0.013 | 83 MB | 25 / 42 MB | ok |
+| CPU, 720p source | 20 (`maxEncoders` cap) | 0.42 (10.1 of 16 threads) | 0.17 | 81 MB | 358 MB | ok |
+| GPU, 1080p source | 1 / 2 | 0.017 | ≤ 0.013 | 220 MB | 34 / 61 MB | ok; NVENC 1–3 %, NVDEC 1–2 %, GPU memory about 220 MB per stream |
+| GPU, 720p source | 1 / 2 | 0.017 | ≤ 0.010 | 206 MB | 25 / 43 MB | ok; GPU memory about 180 MB per stream |
+
+Reading:
+
+- CPU path: the cost per stream rises under load (0.6 → 0.76 thread) because SMT threads share a core. The host
+  failed at 17 streams (1080p source), so its limit is about 15–16 streams on 8 cores: about 0.5 physical core per
+  stream at the limit, 0.6 with 20 % headroom. 720p source: about 0.65 of that.
+- GPU path: decode, scale and encode run on the GPU; host CPU per stream is negligible. Host memory per FFmpeg is
+  about 210–220 MB (CUDA context), twice the CPU path. On a GPU VM host memory becomes the first limit.
+- The earlier ladder test (720/480/360, 1080p30) predicted NVENC use with the NVIDIA table to within 0.3 percentage
+  points of the measured value; the GPU estimates below use the same method.
+- No latency was measured in these runs; capacity uses the failure point. The M3 load test (same host) kept
+  p95 ≤ 173 ms below capacity.
+
+## 3. Per-stream model
+
+| Resource | CPU transcoding | GPU transcoding |
+|---|---|---|
+| CPU | 1080p source: 0.6 physical core (1.2 SMT vCPU); 720p: 0.4 core (0.8 SMT vCPU) | about 0.03 vCPU (FFmpeg + engine) |
+| Host memory | engine about 30 MB + FFmpeg about 100 MB | engine about 30 MB + FFmpeg about 220 MB |
+| GPU | — | encode about 6.6 1080p-equivalent frames/s, decode 30 frames/s, GPU memory about 220 MB |
+| Ingress | source bitrate (6.1 or 3.7 Mbit/s) | same |
+| Engine egress | (Shields pulling + 1 for recording) × output bitrate; output about 7.9 Mbit/s (1080p source) or 5.5 Mbit/s (720p) | same |
+
+Per-node rules that follow:
+
+- Leave about 1–2 GB of host memory for the OS, the engine base and recording buffers
+  (`recording.maxBufferBytes`, default 1 GiB; lower it on small VMs).
+- Set `rtmp.maxStreams` to the node's stream capacity and `transcode.maxEncoders` to 2 × capacity. Readiness turns
+  unready at `maxStreams` (review I-9), so the L4 load balancer health check stops sending new publishes to a full node.
+
+## 4. GCP prices
+
+Source: `github.com/Cyclenerd/google-cloud-pricing-cost-calculator` `pricing.yml`, generated 2026-12-04 from the Cloud
+Billing Catalog API; cross-checked with `gcloud-compute.com`. On-demand USD per hour, Linux, no sustained-use discount.
+T4 GPU prices were not available from these sources and are not used.
+
+| Machine | vCPU / RAM | asia-southeast1 (Singapore) | asia-east1 (Taiwan) | asia-south1 (Mumbai) | us-central1 (Iowa) |
+|---|---|---|---|---|---|
+| `t2d-standard-2` (AMD Milan, 1 vCPU = 1 core) | 2 / 8 GB | 0.1042 | 0.0978 | **0.0558** | 0.0845 |
+| `t2d-standard-4` | 4 / 16 GB | 0.2085 | 0.1957 | **0.1115** | 0.1690 |
+| `c2d-highcpu-2` (Milan, SMT) | 2 / 4 GB | 0.0925 | 0.0868 | 0.0495 | 0.0750 |
+| `n2d-highcpu-2` (SMT) | 2 / 2 GB | 0.0770 | 0.0722 | 0.0412 | 0.0624 |
+| `g2-standard-4` (1 × L4) | 4 / 16 GB | 0.8720 | 0.8184 | 0.7358 | 0.7068 |
+| `g2-standard-8` (1 × L4) | 8 / 32 GB | 1.0531 | 0.9884 | 0.8886 | 0.8536 |
+
+- Taiwan is about 6 % below Singapore. Mumbai is about 46 % below Singapore for the AMD Milan families (T2D, C2D, N2D)
+  and about 16 % below for G2. us-central1 is about 19 % below Singapore.
+- 1-year committed use costs about 0.63 × on-demand (for example `t2d-standard-2` Singapore 0.066, `g2-standard-4`
+  Singapore 0.549).
+- Spot VMs can be preempted; a preemption closes every stream on the node. Not used for ingest nodes.
+
+## 5. Node capacity and cost per stream-hour (1080p source, 480p + 160p, Singapore on-demand)
+
+| Node | Limit | Streams per node (planned) | Cost per node-hour | Cost per stream-hour |
+|---|---|---|---|---|
+| `t2d-standard-2` | CPU: 2 cores / 0.6 | 3 (720p source: 5) | 0.104 | 0.035 (720p: 0.021) |
+| `t2d-standard-4` | CPU | 6 (720p: 10) | 0.209 | 0.035 (720p: 0.021) |
+| `c2d-highcpu-2` | CPU: 1 core | 1–2 | 0.093 | 0.05–0.09 |
+| `g2-standard-4` | host memory: (16 − 2) GB / 0.25 GB | about 50 | 0.872 | 0.017 at full load |
+| `g2-standard-8` | L4 decode / encode at 80 % (about 85) | about 85 | 1.053 | 0.012 at full load |
+
+L4 estimate: 2 NVENC (Ada), preset P4 about 470 frames/s each at the reference clock, scaled to the L4 clock → about
+790 1080p-equivalent frames/s → about 120 streams at 100 %; 4 NVDEC about 3200 frames/s → about 100 streams.
+Accuracy about ± 30 % (clock and small-frame overhead are estimates). `t2d` assumes a Zen 3 core is at least a Zen 2
+core of the test host.
+
+Break-even with the smallest unit: one `g2-standard-4` costs as much as 8.4 `t2d-standard-2`, which carry about
+25 streams (1080p source) or 42 (720p). Below that concurrent load per region the CPU nodes cost less and scale in
+3–5-stream steps; above it a full GPU node costs about half per stream, but it adds capacity in 50-stream steps.
+
+## 6. Costs outside the VM (same order as the VM)
+
+- Recording to Cloud Storage: 3 renditions × one 2 s segment = 1.5 writes/s per stream = 5,400 Class A operations per
+  hour, about USD 0.027 per stream-hour at USD 0.005 per 1,000 (list price, not re-checked here). Stored data: about
+  3.6 GB per stream-hour (1080p source).
+- Engine → Shield traffic: 7.9 Mbit/s = 3.6 GB per stream-hour per Shield. Within one zone over internal IPs it is
+  free; across zones in one region about USD 0.01/GB (about 0.036 per stream-hour per Shield); across regions it is
+  several times more. Keep engines, Shields and the bucket in one region, ideally one zone per pair.
+- RTMP ingress from the internet is free; the L4 load balancer and the CDN are not included.
+
+## 7. Open points
+
+1. T4 (`n1` + T4) price per region; it could be cheaper than L4 per stream when host memory allows.
+2. The x264 speed of a `t2d` vCPU and the real L4 capacity: one run each on the target region with the load tool.
+3. Mumbai: confirm the Milan discount is a list price in the console and check RTT from the publishers.
+4. Image quality NVENC vs x264 at the ladder bitrates (not measured).
