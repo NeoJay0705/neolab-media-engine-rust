@@ -88,7 +88,7 @@ Keyframe interval. A keyframe ends a segment only when the segment is at least `
 
 GOP 2 s profile, for deployments where every encoder sends a 2 s keyframe interval: `hls.maxSegmentDurationSec` 4, `hls.segmentTargetMs` 1000, `rtmp.timestampJumpMs` 900, with `hls.partTargetMs` 500 and `rtmp.timestampToleranceMs` 100 kept at their defaults (a larger `partTargetMs` lets a forward step below it lengthen a segment further). A 2 s encoder is then not closed with ± 1 frame of keyframe jitter, an extra keyframe anywhere in a GOP (scene switch) or a forward timestamp step up to 900 ms, also combined (`tests/gop2s_profile.rs`, 10–60 fps). Effects: HLS memory about 23 instead of 60 MB per 6.17 Mbit/s rendition (§6); TARGETDURATION 4, so non-LL players start about 12 s instead of 36 s behind live and the hold timeout is 12 s; a keyframe interval above 3 s may be closed, above 4 s always; a 1 s interval gives 1 s segments; forward steps above 900 ms start a discontinuity, and the first keyframe after any discontinuity must come within 4 s instead of 12 s; a multitrack track is removed (`backlog`) after 4 s of held frames. `hls.*` and `rtmp.timestampJumpMs` are not reloadable: apply the profile by a restart (drain first, §3).
 
-The 32-bit RTMP timestamp wrap is continuous. Accepted encoder variants: digest handshake, aggregate messages, AMF3 commands with a leading 0 byte, HE-AAC / HE-AAC v2 signalling. Verified with test clients and FFmpeg. Device-tested on the Node engine: PRISM Live Studio on iOS (publish, camera switch, background and return; retested after the P8 part-duration fix: every part ≤ `PART-TARGET`, non-final parts ≥ 85 %, no `part_exceeds_target`). Device-tested on the Rust engine `v0.2.0` (2026-12-09, `abr` over RTMPS with the hook ladder, default config, `docs/20261209-1500_release-v0.2.0_tasks.md`): PRISM Live Studio 3.13.2 on iOS 18.0.1 (iPhone 11; 1080×1920 30 fps H.264 + AAC; keyframe gap 1.0–2.0 s; camera switch and return from background with no gap, discontinuity or forward step above 35 ms) and OBS Studio 32.2.0 on Linux (x264; keyframe gap 4–8 s at the default setting, 2.0 s at 2 s); no transcoder failure, no `part_exceeds_target`. Under the GOP 2 s profile the OBS default would be closed; PRISM and OBS at 2 s would not. With the default `segmentTargetMs` 2000, a 2 s encoder whose keyframe comes a frame early gives a 4 s segment (PRISM: about one segment in four; OBS at 2 s: none). Not device-tested: Streamlabs, Android encoders.
+The 32-bit RTMP timestamp wrap is continuous. Accepted encoder variants: digest handshake, aggregate messages, AMF3 commands with a leading 0 byte, HE-AAC / HE-AAC v2 signalling. Verified with test clients and FFmpeg. Device-tested on the Node engine: PRISM Live Studio on iOS (publish, camera switch, background and return; retested after the P8 part-duration fix: every part ≤ `PART-TARGET`, non-final parts ≥ 85 %, no `part_exceeds_target`). Device-tested on the Rust engine `v0.2.0` (2026-12-09, `abr` over RTMPS with a 720/480/360p CPU transcoding ladder, default config, `docs/20261209-1500_release-v0.2.0_tasks.md`): PRISM Live Studio 3.13.2 on iOS 18.0.1 (iPhone 11; 1080×1920 30 fps H.264 + AAC; keyframe gap median 2.0 s, 1.0 s near the start; camera switch with no gap, discontinuity or forward step above 35 ms; a 15 s background closed by `rtmp.noMediaTimeoutMs` and reconnected as a new connection) and OBS Studio 32.2.0 on Linux (looped 1080p30 file, x264; keyframe gap 4–8 s at the default setting, 2.0 s at 2 s); no transcoder failure, no `part_exceeds_target`. Under the GOP 2 s profile the OBS default would be closed; PRISM and OBS at 2 s would not. With the default `segmentTargetMs` 2000, a 2 s encoder whose keyframe comes a frame early gives a 4 s segment (PRISM: about one segment in four; OBS at 2 s: none). Not device-tested: Streamlabs, Android encoders.
 
 A mobile encoder in the background keeps the connection open but sends no media. `rtmp.noMediaTimeoutMs` (default 10 s) then closes it, and the app reconnects as a new connection when it returns. (PRISM 3.13.2: reconnect about 5 s after the return.) To keep a short background period on one connection, raise `rtmp.noMediaTimeoutMs` above it. Every timer key in ms accepts at most 2147483647 (about 24.8 days; `hls.maxSegmentDurationSec` at most 715827); a larger value fails the config check. On return the stream continues on the same connection, after a discontinuity when the encoder's timestamps jumped by more than `rtmp.timestampJumpMs` (as PRISM's do); a pause longer than `rtmp.stallTimeoutMs` also emits `stalled` and `recovered` events.
 
@@ -181,11 +181,11 @@ The repository's `Dockerfile` builds one image for `transcode.encoder` `none`, `
 Build from a release tag (private services pin the tag, Node requirements R15.5):
 
 ```bash
-git checkout v0.1.0
-docker build -t neolab-media-engine:v0.1.0 .
+git checkout v0.2.0
+docker build -t neolab-media-engine:v0.2.0 .
 # optional: pin the base images
 docker build --build-arg RUST_IMAGE=rust:1.98.1-trixie@sha256:<digest> \
-  --build-arg RUNTIME_IMAGE=debian:trixie-slim@sha256:<digest> -t neolab-media-engine:v0.1.0 .
+  --build-arg RUNTIME_IMAGE=debian:trixie-slim@sha256:<digest> -t neolab-media-engine:v0.2.0 .
 ```
 
 Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit; the image sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`; on Kubernetes the NVIDIA device plugin):
@@ -193,7 +193,7 @@ Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit
 ```bash
 docker run -d --name engine --network host --stop-timeout <seconds> \
   -v /etc/neolab-media-engine:/etc/neolab-media-engine:ro \
-  neolab-media-engine:v0.1.0
+  neolab-media-engine:v0.2.0
 ```
 
 - Ports: inside the container use ports ≥ 1024 (a non-root process cannot bind lower ports where `net.ipv4.ip_unprivileged_port_start` is not lowered, as on Kubernetes); expose 443 for RTMPS through the L4 LB or a port mapping. With port mappings (`-p`) instead of the host network, listeners must bind `0.0.0.0` and `advertise.*` must name the addresses reachable from outside.
