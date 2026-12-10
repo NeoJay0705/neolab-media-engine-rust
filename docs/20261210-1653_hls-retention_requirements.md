@@ -46,7 +46,7 @@ pending GOP 2 s requirement) follow in nex-stream once this exists.
 
 | # | Question | Current recommendation (input to the decision) |
 |---|---|---|
-| Q1 | Settings shape: (a) W plus the existing TD and `segmentTargetMs`; (b) W plus one "expected maximum GOP" G from which the engine derives `segmentTargetMs` (≤ G, so S ≈ G) and TD (≥ G + `segmentTargetMs` + jitter margin) | (a) for the engine, keeping the GOP 2 s profile as the documented derivation; (b) as a documented table or a deployment-side helper. S cannot be a setting (F2) |
+| Q1 | Settings shape: (a) W plus the existing TD and `segmentTargetMs`; (b) W plus one "expected maximum GOP" G from which the engine derives `segmentTargetMs` (≤ G, so S ≈ G) and TD (≥ G + `segmentTargetMs` + jitter margin) | (a) for the engine, keeping the GOP 2 s profile as the documented derivation; (b) as a documented table or a deployment-side helper. S cannot be a setting (F2). Also weigh, for either shape: S ≈ max(GOP, `segmentTargetMs`), so a target of 1000 gives 1 s segments to 1 s GOP encoders and doubles the recording PUT requests (nex-stream `docs/stream-platform_gop2s-profile_requirements.md` §7 A3); a target of 2000 needs TD 5 for a 2 s GOP (a keyframe one frame early gives a 4 s segment; worst case about 4.9 s with a 900 ms timestamp step; not covered by `tests/gop2s_profile.rs`) and makes non-LL players start 15 s instead of 12 s behind live |
 | Q2 | `extraWindowSegments` after the change: accepted and mapped to W = 3 × TD + extra × `segmentTargetMs`; or accepted and ignored with a warning; or rejected (breaks PC-2) | Mapped, deprecated in the docs |
 | Q3 | Default W | 3 × TD, the current default window, so default memory stays about the same |
 
@@ -54,3 +54,5 @@ pending GOP 2 s requirement) follow in nex-stream once this exists.
 
 Round 1 (2026-12-10): drafted by the main agent from the user's statement and the analysis of the same day.
 Review: none yet; the read-only review runs once requirements gathering is complete (user, 2026-12-10).
+Round 2 (2026-12-10): §5 Q1 gets the segment target trade-off (recording PUT cost against TD margin and non-LL
+latency) as input to the decision (user).
