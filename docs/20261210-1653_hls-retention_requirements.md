@@ -54,5 +54,7 @@ pending GOP 2 s requirement) follow in nex-stream once this exists.
 
 Round 1 (2026-12-10): drafted by the main agent from the user's statement and the analysis of the same day.
 Review: none yet; the read-only review runs once requirements gathering is complete (user, 2026-12-10).
+Follow-up in nex-stream (pending, starts after an engine release with this requirement): its
+`docs/stream-platform_engine-window_requirements.md` sets the window from its viewer playlists (user, 2026-12-10).
 Round 2 (2026-12-10): §5 Q1 gets the segment target trade-off (recording PUT cost against TD margin and non-LL
 latency) as input to the decision (user).
