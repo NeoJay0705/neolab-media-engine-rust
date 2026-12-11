@@ -1,8 +1,8 @@
 # HLS retention — Requirements
 
 Status: CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
-every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Next: the
-design.
+every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Round 7
+(user): `hls.extraWindowSegments` is removed (H5, D4); §5b O1 waits for the user. Next: the design.
 
 ## 1. Goal
 
@@ -22,7 +22,8 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
 | F5 | Both list complete segments from the newest until their sum reaches W, so a playlist holds L seconds of complete segments with W ≤ L < W + S (L = W when W is a multiple of a constant S), plus the open segment | `src/hls/store.rs` (`evict`); nex-stream `services/playlist/src/render.rs:124-137` |
 | F6 | Readers of the engine's segment memory: live viewers (playlist range), viewers holding an older playlist, LL-HLS viewers (parts of the open segment and of recent complete segments, F4), metadata snapshots (the window). Not readers: recording uploads (own buffer `recording.maxBufferBytes`), longer DVR (nex-stream S4, from storage), closed connections (kept `hls.retentionMs` as a whole) | `src/recording/`; `src/hls/store.rs`; nex-stream S4 design |
 | F7 | nex-stream viewers get its playlists, not the engine's: W = max(`window_secs` 30, 3 × TD), never older than the engine's oldest segment; its engine config sets TD 12 and `extraWindowSegments` 12. Non-blocking media playlists are `no-cache`, blocking ones `max-age=1` at the CDN | nex-stream `services/playlist/src/render.rs`, `services/playlist/src/http.rs:215,294`, `deploy/base/engine/config.json.tmpl` |
-| F8 | `hls.extraWindowSegments` is a documented configuration key (external contract, PC-2); `hls.*` keys are not applied by a `SIGHUP` reload | `docs/operations.md` §2, §6; `config.example.json` |
+| F8 | `hls.extraWindowSegments` is a documented configuration key (external contract, PC-2); an unknown key in a config section is a configuration error (`<section>.<key>: unknown key`); `hls.*` keys are not applied by a `SIGHUP` reload | `docs/operations.md` §2, §6; `config.example.json`; `src/config.rs` (`sub`) |
+| F10 | Configs that set `hls.extraWindowSegments` today: nex-stream (template and its copies, value 12), Rust tests and `config.example.json` of this repository, and Node black-box suite files run against this engine (`node:test/e2e/ertmp-e2e.test.ts`, `node:test/e2e/ingest-compat.test.ts`, `node:test/diff/diff.suite.ts`) | grep of the three repositories |
 | F9 | The current grace runs on the monotonic clock; retired segments are purged only at a segment end or a lookup miss, so they can stay up to one segment longer than the grace | `src/hls/store.rs` (`evict`, `find`, `purge_retired`) |
 
 ## 3. Requirements
@@ -42,16 +43,18 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
   segment lengths up to S_max ≤ TD. `docs/operations.md` §6 states this rule and its real-time input assumption.
 - H4 Settings: W plus the existing `hls.maxSegmentDurationSec`, `hls.segmentTargetMs` and `rtmp.timestampJumpMs`;
   profiles stay in `docs/operations.md` §7. Nothing else changes live retention.
-- H5 External contract (PC-2): existing configs keep starting. `hls.extraWindowSegments` is deprecated: without W it
-  gives W = 3 × TD + `extraWindowSegments` × `segmentTargetMs` / 1000, with a `warn` log line when above 0; W together
-  with `extraWindowSegments` above 0 is a configuration error (0 with W is accepted).
+- H5 External contract change (PC-2, approved by the user 2026-12-11): `hls.extraWindowSegments` is removed with
+  everything that serves only it (config field, window rule, documentation, tests). A config that still sets it fails
+  at start with the existing unknown-key error (F8). Every config of F10 is updated before it runs against this
+  release: nex-stream in the same upgrade (its engine-window requirement N1), the Node black-box runs by the
+  regression method the design chooses.
 
 Examples at 6.17 Mbit/s per rendition (0.77 MB per second of media), S 2, P 0.5:
 
 | Config | Today (F1 bound) | H3 bound | Dominant rule |
 |---|---|---|---|
 | TD 12, W 36 (engine default) | 78 s | 79.5 s (61 MB) | Partial Segments (6 × TD) |
-| TD 12, `extraWindowSegments` 12 (nex-stream today, W 60 by H5) | 102 s | 79.5 s (61 MB) | Partial Segments |
+| TD 12, `extraWindowSegments` 12 (nex-stream today; after the change it sets W 60 to keep its playlist) | 102 s | 79.5 s (61 MB) | Partial Segments |
 | TD 4, W 30 (nex-stream GOP 2 s profile; today `extraWindowSegments` 18) | 66 s | 39 s (30 MB) | Media Segments (L + 2S) |
 
 S is the real segment length, not a setting (F2). Under the GOP 2 s profile (`segmentTargetMs` 1000) a strict 2 s
@@ -71,11 +74,17 @@ nex-stream once this exists).
 | D1 | Basis of availability (was P6) | HLS 2nd edition (F3), both the Media Segment and the Partial Segment rule, margin M = 5 s | The spec the engine serves; it keeps only what readers need. M covers the nex-stream metadata delay, the 1 s CDN cache of blocking playlists (F7) and client fetch time. A player paused for longer than about S + M without reloading its playlist gets 404 for the oldest segment and must reload |
 | D2 | Longest playlist (was P1) | Measured per segment, not taken as W | L can exceed W by up to S (F5) |
 | D3 | Bound (was P2) | H3, with on-time removal | 2W + 2S holds only for W a multiple of a constant S and leaves out the Partial Segments |
-| D4 | `extraWindowSegments` (was Q2, P3) | H5 | Keeps PC-2 and the playlist length of configs that rely on it; under D1 the mapping does not raise nex-stream's memory (table above) |
+| D4 | `extraWindowSegments` (was Q2, P3) | Removed (H5; user, round 7, replaces the review's deprecation) | W covers its use; compatibility is not needed (user). Fail fast at start instead of ignoring it, so a forgotten config does not silently shorten a playlist |
 | D5 | Input bursts (was P4) | Keep the monotonic clock; document the real-time input assumption | Availability is about elapsed time; the current rule behaves the same |
 | D6 | W limits (was P5) | H1 | Same style as the existing `hls` checks; the upper limit keeps timer arithmetic valid |
 | D7 | Settings shape (was Q1) | W plus the existing keys | S cannot be a setting (F2); no single GOP value fixes `segmentTargetMs` (recording PUT cost) and TD (margin, latency) together |
 | D8 | Default W (was Q3) | 3 × TD | The HLS minimum and today's default window |
+
+## 5b. Open (round 7)
+
+| # | Item | Recommendation |
+|---|---|---|
+| O1 | L appears only in the H3 bound and in F5. The setting stays W (L follows from W and the real segments and cannot be set). H3 can use one bound in W for every case, since L < W + S: max(W + 3 × S_max, 6 × TD + S_max + P) + M, S_max = the longest segment expected (≤ TD). Cost: the stated bound is up to one S higher than the exact one when W is a multiple of a constant S (GOP 2 s profile with S 2: 41 s instead of 39 s, about 1.5 MB per 6.17 Mbit/s rendition) | Use the one W-based bound in H3 and `docs/operations.md` §6; keep L only as the design's measured "longest playlist" (H2) |
 
 ## 6. Review log
 
@@ -95,3 +104,5 @@ citations (§4.1, F5 wording, LL-HLS readers); R-7 CDN cache source line; R-8 pr
 facts and text not needed (old F4, F11, nex-stream arithmetic, RFC 8216 basis) removed. Decisions in §5.
 Round 6 (2026-12-11): the user agreed and asked what 39 s is in memory (about 30 MB per 6.17 Mbit/s rendition, media
 bytes, H3 bound) and what L, S and P are and S under the GOP 2 s profile; the varying-S bound of that profile added.
+Round 7 (2026-12-11): the user asked whether W is still needed now that L exists (W stays the setting; O1 proposes
+dropping L from the stated bound) and removed `hls.extraWindowSegments` without compatibility (H5, D4, F8, F10).
