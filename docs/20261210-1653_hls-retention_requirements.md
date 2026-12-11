@@ -29,8 +29,8 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
 
 - H1 Window by time: each rendition's playlist lists the newest complete segments whose sum reaches at least W
   seconds, plus the open segment. W is set in seconds, defaults to 3 × TD, and is not reloadable (like the other
-  `hls.*` keys). W below 3 × TD, or so large that W × 1000 exceeds the engine's timer limit (R1.10), is a
-  configuration error at start.
+  `hls.*` keys). W below 3 × TD, or so large that a derived H2 deadline in ms exceeds the engine's timer limit
+  (2147483647, R1.10), is a configuration error at start.
 - H2 Availability is derived, not set: on the monotonic clock, a complete segment (its parts and the whole segment)
   stays readable until both deadlines of F3 have passed, each plus a fixed margin M = 5 s:
   (1) Media Segment: the time it first appeared in the playlist + its duration + the duration of the longest playlist
@@ -48,11 +48,11 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
 
 Examples at 6.17 Mbit/s per rendition (0.77 MB per second of media), S 2, P 0.5:
 
-| Config | Today (F1) | H3 | Of which dominates |
+| Config | Today (F1 bound) | H3 bound | Dominant rule |
 |---|---|---|---|
-| TD 12, W 36 (engine default) | about 76 s | 79.5 s (61 MB) | Partial Segments (6 × TD) |
-| TD 12, `extraWindowSegments` 12 (nex-stream today, W 60 by H5) | about 100 s | 79.5 s (61 MB) | Partial Segments |
-| TD 4, W 30 (nex-stream GOP 2 s profile) | about 64 s | 39 s (30 MB) | Media Segments (L + 2S) |
+| TD 12, W 36 (engine default) | 78 s | 79.5 s (61 MB) | Partial Segments (6 × TD) |
+| TD 12, `extraWindowSegments` 12 (nex-stream today, W 60 by H5) | 102 s | 79.5 s (61 MB) | Partial Segments |
+| TD 4, W 30 (nex-stream GOP 2 s profile; today `extraWindowSegments` 18) | 66 s | 39 s (30 MB) | Media Segments (L + 2S) |
 
 ## 4. Out of scope
 
