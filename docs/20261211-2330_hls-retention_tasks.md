@@ -13,10 +13,12 @@ repositories); T3 and T5 may run in parallel (different owners and files).
 | T3 | V5 | main agent | T2 | `docs/operations.md` §6, §7; `CHANGELOG.md` unreleased entry | The V5 statements exist and match the T2 code | DONE (this commit) |
 | T4 | DD6 | sea | T0 | Node repository (`../neolab-media-engine`): the three E7 files select `windowSec` with `usingEngineBin()`; local commit, no push | Diff of the three files only; Node `src/` unchanged; commit id | DONE (Node repository `f0183df`, local) |
 | T5 | V4 | sea | T2, T4 | fmt, clippy, `cargo test`, `ci.yml` black-box list, `e2e.yml` list with the T4 commit | Each command with pass / fail counts; GPU skips named | DONE (all pass; one flaky e2e case, below) |
-| T6 | all | review-agent-neon | T3, T5 | Read-only review: the implementation matches the requirements | Findings checked by the main agent; fixes as new tasks | — |
+| T6 | all | review-agent-neon | T3, T5 | Read-only review: the implementation matches the requirements | Findings checked by the main agent; fixes as new tasks | DONE (no High or Medium; 3 Low fixed in the next commit) |
 | T7 | U1 | main agent | T6, user approval | Push of the Node commit; pin update in `.github/actions/setup/action.yml` | `ci.yml` green on the new pin; the `e2e.yml` list passes locally at the pinned commit (no dispatch credentials here) | — |
 
 T5 evidence (2026-12-11): fmt, clippy, fuzz check clean; `cargo test --locked` 1016 passed, 1 ignored (`recording_s3`,
 Docker); `ci.yml` list 55 / 55; `e2e.yml` list 21 tests, GPU case ran: `container.test.ts` "encoder cpu" failed once
 (hls.js level 1 playback stall, no 404 or fragment load error) and passed when run alone; unrelated to the window or
 retention (judged from the log).
+T6 (2026-12-11, review-agent-neon): implementation matches H1–H5 and DD1–DD7; Low findings checked and fixed: `longest`
+raised only for complete segments, `run_window(extra)` test helper removed, `tests/multitrack.rs` windowSec 516 (TD 12).
