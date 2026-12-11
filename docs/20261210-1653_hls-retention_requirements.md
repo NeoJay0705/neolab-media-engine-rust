@@ -23,7 +23,7 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
 | F6 | Readers of the engine's segment memory: live viewers (playlist range), viewers holding an older playlist, LL-HLS viewers (parts of the open segment and of recent complete segments, F4), metadata snapshots (the window). Not readers: recording uploads (own buffer `recording.maxBufferBytes`), longer DVR (nex-stream S4, from storage), closed connections (kept `hls.retentionMs` as a whole) | `src/recording/`; `src/hls/store.rs`; nex-stream S4 design |
 | F7 | nex-stream viewers get its playlists, not the engine's: W = max(`window_secs` 30, 3 × TD), never older than the engine's oldest segment; its engine config sets TD 12 and `extraWindowSegments` 12. Non-blocking media playlists are `no-cache`, blocking ones `max-age=1` at the CDN | nex-stream `services/playlist/src/render.rs`, `services/playlist/src/http.rs:215,294`, `deploy/base/engine/config.json.tmpl` |
 | F8 | `hls.extraWindowSegments` is a documented configuration key (external contract, PC-2); an unknown key in a config section is a configuration error (`<section>.<key>: unknown key`); `hls.*` keys are not applied by a `SIGHUP` reload | `docs/operations.md` §2, §6; `config.example.json`; `src/config.rs` (`sub`) |
-| F10 | Configs that set `hls.extraWindowSegments` today: nex-stream (template and its copies, value 12), Rust tests and `config.example.json` of this repository, and Node black-box suite files run against this engine (`node:test/e2e/ertmp-e2e.test.ts`, `node:test/e2e/ingest-compat.test.ts`, `node:test/diff/diff.suite.ts`) | grep of the three repositories |
+| F10 | Configs that set `hls.extraWindowSegments` today: nex-stream (template and its copies, value 12), Rust tests and `config.example.json` of this repository, and Node black-box suite files run against this engine (`node:test/e2e/ertmp-e2e.test.ts`, `node:test/e2e/ingest-compat.test.ts`, `node:test/helpers/transcode-e2e.ts`; `node:test/diff/diff.suite.ts` is in no workflow) | grep of the three repositories |
 | F9 | The current grace runs on the monotonic clock; retired segments are purged only at a segment end or a lookup miss, so they can stay up to one segment longer than the grace | `src/hls/store.rs` (`evict`, `find`, `purge_retired`) |
 
 ## 3. Requirements
@@ -107,3 +107,5 @@ bytes, H3 bound) and what L, S and P are and S under the GOP 2 s profile; the va
 Round 7 (2026-12-11): the user asked whether W is still needed now that L exists (W stays the setting; O1 proposes
 dropping L from the stated bound) and removed `hls.extraWindowSegments` without compatibility (H5, D4, F8, F10).
 Round 8 (2026-12-11): the user accepted O1; H3 states the bound in W only (GOP 2 s profile 41 s, exact peak 39 s).
+Round 9 (2026-12-11): F10 corrected by the design review (`transcode-e2e.ts` added). The design review proposes A1
+(H3 wording), A2 (H1 limit) and A3 (H2 floor), waiting for the user (design §5).
