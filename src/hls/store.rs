@@ -712,8 +712,11 @@ impl RenditionState {
             .iter()
             .filter(|s| s.complete)
             .fold(0.0, |n, s| n + s.duration_sec);
-        for a in i.avail.iter_mut() {
-            a.longest = a.longest.max(longest);
+        // Only segments listed as complete get it: `longest` is the longest playlist that contained the segment.
+        for (s, a) in i.window.iter().zip(i.avail.iter_mut()) {
+            if s.complete {
+                a.longest = a.longest.max(longest);
+            }
         }
         self.purge_retired(i);
         Self::collect_inits(i);

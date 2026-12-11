@@ -881,10 +881,7 @@ async fn hls_skip_is_ignored_can_skip_until_is_not_advertised() {
 
 // ---------------------------------------------------------------- V3 window (§6.2)
 
-async fn run_window(extra: u64) -> Fx {
-    run_window_sec(6 + 2 * extra).await // 3 x TD = 6 s = 3 segments of 2 s, plus `extra` segments
-}
-
+/// `window_sec` 6 = 3 x TD = 6 s = 3 segments of 2 s.
 async fn run_window_sec(window_sec: u64) -> Fx {
     let s = setup(&[("maxSegmentDurationSec", 2), ("windowSec", window_sec)]).await;
     s.1.init(0);
@@ -919,7 +916,7 @@ fn num_after(t: &str, tag: &str) -> u64 {
 async fn keeps_ge_3_x_targetduration_of_complete_segments_after_every_eviction_media_sequence_discontinuity_sequence_and_map_stay_consistent()
  {
     run(5000, async {
-        let (f, p) = run_window(0).await;
+        let (f, p) = run_window_sec(6).await;
         for m in 0..9u64 {
             if m == 0 {
                 p.init(1);
@@ -1008,7 +1005,7 @@ async fn window_sec_above_3_x_td_keeps_the_newest_segments_reaching_it() {
 #[tokio::test]
 async fn nothing_is_evicted_while_the_remaining_segments_would_total_lt_3_x_targetduration() {
     run(5000, async {
-        let (f, p) = run_window(0).await;
+        let (f, p) = run_window_sec(6).await;
         p.complete(0, 4); // 2 s
         p.complete(1, 4); // 4 s
         p.complete(2, 4); // 6 s: exactly 3 x TD, nothing evicted

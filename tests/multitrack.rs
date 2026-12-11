@@ -113,7 +113,7 @@ async fn start(rtmp: Vec<(&'static str, u64)>) -> (Full, Changes) {
         hls: vec![
             ("partTargetMs", 500),
             ("segmentTargetMs", 1000),
-            ("windowSec", 172), // 3 x TD (4 s) + 40 x TD
+            ("windowSec", 516), // 3 x TD + 40 x TD, TD = 12 (default maxSegmentDurationSec)
         ],
         rtmp,
         ..Default::default()
