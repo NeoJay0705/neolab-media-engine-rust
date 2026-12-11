@@ -2,7 +2,7 @@
 
 Status: CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
 every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Round 7
-(user): `hls.extraWindowSegments` is removed (H5, D4); §5b O1 waits for the user. Next: the design.
+(user): `hls.extraWindowSegments` is removed (H5, D4); O1 accepted (H3 in W only). Next: the design.
 
 ## 1. Goal
 
@@ -38,9 +38,9 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
   that contained it (sum of complete segments); (2) Partial Segments: the time its EXT-X-PART tags left the playlist
   + 3 × TD. No setting lowers either deadline.
 - H3 Retention and sizing: a segment is removed once both H2 deadlines have passed, without waiting for the next
-  segment end. Under real-time input, media kept per rendition is at most max(L + 2S, 6 × TD + S + P) + M for a
-  constant segment length S (P = `hls.partTargetMs` / 1000), and below max(W + 3 × S_max, 6 × TD + S_max + P) + M for
-  segment lengths up to S_max ≤ TD. `docs/operations.md` §6 states this rule and its real-time input assumption.
+  segment end. Under real-time input, media kept per rendition is at most max(W + 3 × S_max, 6 × TD + S_max + P) + M,
+  where S_max is the longest segment expected (≤ TD) and P = `hls.partTargetMs` / 1000. `docs/operations.md` §6 states
+  this rule and its real-time input assumption.
 - H4 Settings: W plus the existing `hls.maxSegmentDurationSec`, `hls.segmentTargetMs` and `rtmp.timestampJumpMs`;
   profiles stay in `docs/operations.md` §7. Nothing else changes live retention.
 - H5 External contract change (PC-2, approved by the user 2026-12-11): `hls.extraWindowSegments` is removed with
@@ -49,16 +49,16 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
   release: nex-stream in the same upgrade (its engine-window requirement N1), the Node black-box runs by the
   regression method the design chooses.
 
-Examples at 6.17 Mbit/s per rendition (0.77 MB per second of media), S 2, P 0.5:
+Examples at 6.17 Mbit/s per rendition (0.77 MB per second of media), S_max 2, P 0.5:
 
 | Config | Today (F1 bound) | H3 bound | Dominant rule |
 |---|---|---|---|
 | TD 12, W 36 (engine default) | 78 s | 79.5 s (61 MB) | Partial Segments (6 × TD) |
 | TD 12, `extraWindowSegments` 12 (nex-stream today; after the change it sets W 60 to keep its playlist) | 102 s | 79.5 s (61 MB) | Partial Segments |
-| TD 4, W 30 (nex-stream GOP 2 s profile; today `extraWindowSegments` 18) | 66 s | 39 s (30 MB) | Media Segments (L + 2S) |
+| TD 4, W 30 (nex-stream GOP 2 s profile; today `extraWindowSegments` 18) | 66 s | 41 s (32 MB) | Media Segments (W + 3 × S_max) |
 
 S is the real segment length, not a setting (F2). Under the GOP 2 s profile (`segmentTargetMs` 1000) a strict 2 s
-keyframe interval gives S = 2; frame jitter, an extra keyframe (scene switch) or a 1 s encoder make it vary between
+keyframe interval gives S = 2 (exact peak 39 s, since L = W); frame jitter, an extra keyframe (scene switch) or a 1 s encoder make it vary between
 about 1 and 3 s, and S_max ≤ TD = 4 bounds it: at most max(30 + 3 × 4, 6 × 4 + 4 + 0.5) + 5 = 47 s (36 MB).
 
 ## 4. Out of scope
@@ -73,7 +73,7 @@ nex-stream once this exists).
 |---|---|---|---|
 | D1 | Basis of availability (was P6) | HLS 2nd edition (F3), both the Media Segment and the Partial Segment rule, margin M = 5 s | The spec the engine serves; it keeps only what readers need. M covers the nex-stream metadata delay, the 1 s CDN cache of blocking playlists (F7) and client fetch time. A player paused for longer than about S + M without reloading its playlist gets 404 for the oldest segment and must reload |
 | D2 | Longest playlist (was P1) | Measured per segment, not taken as W | L can exceed W by up to S (F5) |
-| D3 | Bound (was P2) | H3, with on-time removal | 2W + 2S holds only for W a multiple of a constant S and leaves out the Partial Segments |
+| D3 | Bound (was P2, O1) | H3 in W only, with on-time removal | 2W + 2S holds only for W a multiple of a constant S and leaves out the Partial Segments |
 | D4 | `extraWindowSegments` (was Q2, P3) | Removed (H5; user, round 7, replaces the review's deprecation) | W covers its use; compatibility is not needed (user). Fail fast at start instead of ignoring it, so a forgotten config does not silently shorten a playlist |
 | D5 | Input bursts (was P4) | Keep the monotonic clock; document the real-time input assumption | Availability is about elapsed time; the current rule behaves the same |
 | D6 | W limits (was P5) | H1 | Same style as the existing `hls` checks; the upper limit keeps timer arithmetic valid |
@@ -84,7 +84,7 @@ nex-stream once this exists).
 
 | # | Item | Recommendation |
 |---|---|---|
-| O1 | L appears only in the H3 bound and in F5. The setting stays W (L follows from W and the real segments and cannot be set). H3 can use one bound in W for every case, since L < W + S: max(W + 3 × S_max, 6 × TD + S_max + P) + M, S_max = the longest segment expected (≤ TD). Cost: the stated bound is up to one S higher than the exact one when W is a multiple of a constant S (GOP 2 s profile with S 2: 41 s instead of 39 s, about 1.5 MB per 6.17 Mbit/s rendition) | Use the one W-based bound in H3 and `docs/operations.md` §6; keep L only as the design's measured "longest playlist" (H2) |
+| O1 | L appears only in the H3 bound and in F5. The setting stays W (L follows from W and the real segments and cannot be set). H3 can use one bound in W for every case, since L < W + S: max(W + 3 × S_max, 6 × TD + S_max + P) + M, S_max = the longest segment expected (≤ TD). Cost: the stated bound is up to one S higher than the exact one when W is a multiple of a constant S (GOP 2 s profile with S 2: 41 s instead of 39 s, about 1.5 MB per 6.17 Mbit/s rendition) | Accepted by the user (round 8): H3 uses this bound; L stays only as the measured "longest playlist" (H2) |
 
 ## 6. Review log
 
@@ -106,3 +106,4 @@ Round 6 (2026-12-11): the user agreed and asked what 39 s is in memory (about 30
 bytes, H3 bound) and what L, S and P are and S under the GOP 2 s profile; the varying-S bound of that profile added.
 Round 7 (2026-12-11): the user asked whether W is still needed now that L exists (W stays the setting; O1 proposes
 dropping L from the stated bound) and removed `hls.extraWindowSegments` without compatibility (H5, D4, F8, F10).
+Round 8 (2026-12-11): the user accepted O1; H3 states the bound in W only (GOP 2 s profile 41 s, exact peak 39 s).
