@@ -12,7 +12,7 @@ runs:
       uses: actions/checkout@v7
       with:
         repository: NeoJay0705/neolab-media-engine
-        ref: 79cc9a925f5f75e2b08109ce4d9f3e3924ee704e
+        ref: f0183df5c357173063bb8d82ec7ac050cb853994
         path: node-engine
     - uses: actions/setup-node@v7
       with:

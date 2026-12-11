@@ -1,6 +1,6 @@
 # HLS retention — Design
 
-Status: CONFIRMED by the user on 2026-12-11 (round 2, A1, A2, A3 and U1 as recommended; the read-only review by
+Status: IMPLEMENTED (2026-12-12, tasks T0–T7 done). CONFIRMED by the user on 2026-12-11 (round 2, A1, A2, A3 and U1 as recommended; the read-only review by
 review-agent-fable is applied, §6). Requirements: `docs/20261210-1653_hls-retention_requirements.md` (CONFIRMED, round 8). Tasks:
 `docs/20261211-2330_hls-retention_tasks.md`.
 

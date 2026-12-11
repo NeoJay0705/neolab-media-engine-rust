@@ -1,6 +1,6 @@
 # HLS retention — Requirements
 
-Status: CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
+Status: IMPLEMENTED 2026-12-12 (design and tasks `docs/20261211-2330_hls-retention_*.md`). CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
 every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Round 7
 (user): `hls.extraWindowSegments` is removed (H5, D4); O1 accepted (H3 in W only). Round 10 (user): A1, A2, A3 of the
 design review accepted (H1, H2, H3). Design: `docs/20261211-2330_hls-retention_design.md`.

@@ -1,7 +1,7 @@
 # Media Engine Core — Operations Notes
 
 Living document for deployment of the Rust engine. Its behavior is the Node engine's `v0.1.0` except the approved differences of `docs/20261204-1158_rust-port_requirements.md` §5 (D1 metrics, D2 container), the TLS key types of §10 and the reliability fixes of `docs/20261207-2300_reliability-fixes_requirements.md` (R1: non-blocking log queue, exit on uncaught errors, shutdown watchdog, fd limit and backlog, timer key bounds, monotonic durations, FFmpeg children dying with the engine) and the pre-admission RTMP message limit of `docs/20261208-2349_review-closeout_requirements.md` R3.1 (§6).
-`node:` paths refer to the Node engine repository (`github.com/NeoJay0705/neolab-media-engine`) at commit `79cc9a9` (branch `rust-port-harness`; its engine source is tag `v0.1.0`, and its tests and load tools start this engine through `ENGINE_BIN`). Design references: `node:docs/media-engine-core_P2-lifecycle-control_design.md`, `node:docs/media-engine-core_P3-metadata-stream_design.md`, `node:docs/media-engine-core_P5-ops-hardening_design.md`, `node:docs/media-engine-core_P9-abr-ertmp_design.md`.
+`node:` paths refer to the Node engine repository (`github.com/NeoJay0705/neolab-media-engine`) at commit `f0183df` (branch `rust-port-harness`; its engine source is tag `v0.1.0`, and its tests and load tools start this engine through `ENGINE_BIN`). Design references: `node:docs/media-engine-core_P2-lifecycle-control_design.md`, `node:docs/media-engine-core_P3-metadata-stream_design.md`, `node:docs/media-engine-core_P5-ops-hardening_design.md`, `node:docs/media-engine-core_P9-abr-ertmp_design.md`.
 
 ## 1. Listeners
 

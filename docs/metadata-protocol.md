@@ -2,7 +2,7 @@
 
 Protocol version: **2** (P9: renditions). Version 1 had one rendition per connection with the playlist fields directly in `stream` and no `rendition` field.
 
-The media engine owns this protocol; subscribers (for example a playlist server) follow it. The Rust engine implements version 2 unchanged; `node:` paths refer to the Node engine repository (`github.com/NeoJay0705/neolab-media-engine`) at commit `79cc9a9`. The metadata is enough to build LL-HLS playlists for the engine's output without reading media.
+The media engine owns this protocol; subscribers (for example a playlist server) follow it. The Rust engine implements version 2 unchanged; `node:` paths refer to the Node engine repository (`github.com/NeoJay0705/neolab-media-engine`) at commit `f0183df`. The metadata is enough to build LL-HLS playlists for the engine's output without reading media.
 
 ## 1. Request
 
