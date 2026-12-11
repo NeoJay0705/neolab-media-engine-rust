@@ -2,7 +2,7 @@
 //! step, VM resume) does not change them. One test per site; each runs with a fake wall clock that jumps by +-1 hour while
 //! the monotonic clock advances normally, and the duration-based behaviour must be the unchanged one.
 //!
-//! The sites: HLS retired-segment grace, recorder retry limit, transcoder restart back-off, transcode session stall, metadata
+//! The sites: HLS retired-segment availability, recorder retry limit, transcoder restart back-off, transcode session stall, metadata
 //! no-progress watchdog, RTMP connection `durationMs`.
 //!
 //! `Clocks` is the pair of fakes. The monotonic one is what the module under test is given (`mono`); the wall one is the
@@ -116,12 +116,18 @@ async fn advance(ms: u64) {
 
 // ---------------------------------------------------------------- HLS retired-segment grace
 
-/// A removed segment's media stays downloadable for 3 x TARGETDURATION of monotonic time, whatever the wall clock does.
+/// A removed segment's media stays downloadable until its H2 deadline of monotonic time, whatever the wall clock does.
+///
+/// Hand computation (TD 2, W 6, 2 s segments, every event at the same monotonic clock c0 because the paused tokio time
+/// does not move during the feed): segment 0 has listed_at = c0 and longest = 6 (window sums 2, 4, 6 after each evict);
+/// it is evicted at the end of segment 3 (sum 8, the newest 3 segments reach W). Media deadline c0 + (2 + 6) * 1000 =
+/// c0 + 8000. The playlist after it is 6 s = 3 x TD, not above, so parts_unlisted_at is the eviction clock c0 and the
+/// part deadline is c0 + 6000; floor c0. deadline = ceil(max(8000, 6000, 0)) + 5000 = c0 + 13000.
 async fn retired_segment_grace(jump: i64) {
     in_local(async move {
         let c = TokioClocks::new();
         let mut cfg = hls();
-        cfg.max_segment_duration_sec = 2; // grace 3 x 2 s = 6000 ms
+        cfg.max_segment_duration_sec = 2; // deadline 13000 ms after the eviction (see above)
         cfg.window_sec = 6;
         cfg.retention_ms = 600_000;
         let store = HlsStore::new(StoreOptions {
@@ -145,12 +151,12 @@ async fn retired_segment_grace(jump: i64) {
         advance(3000).await; // 5000 ms after the eviction
         assert!(rend.get_segment(0).is_some(), "kept within the grace");
         assert!(rend.get_part(0, 0).is_some());
-        advance(1000).await; // exactly 6000 ms: still kept (`<=`)
+        advance(8000).await; // exactly 13000 ms: still kept (`<=`)
         assert!(
             rend.get_segment(0).is_some(),
             "kept at the end of the grace"
         );
-        advance(1).await; // 6001 ms
+        advance(1).await; // 13001 ms
         assert!(rend.get_segment(0).is_none(), "purged after the grace");
         assert!(rend.get_segment(3).is_some(), "the window is untouched");
         store.close();

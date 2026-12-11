@@ -5,12 +5,17 @@
 //! Operations: pipeline output calls (`init`, `segmentStart`, `part`, `hint`, `segmentEnd`, `end`) on the primary or on an extra
 //! rendition, `addRendition`, `removeRendition`, `clock` (set the fake clock) and `sleep` (real time, for the retention timer).
 //! After EVERY operation the whole observable output is compared, for connection `c1` (resources of every rendition id,
-//! every init version, every part and every segment that any operation of the scenario mentions, so evicted, retained and
-//! expired ones are all asked):
+//! every init version, every part and every segment that any operation of the scenario mentions; Node and Rust are asked all
+//! of them, but only the ones the CURRENT Rust window refers to are compared, see below):
 //!  - the media playlist text (`renderPlaylist(view)`) of every visible rendition;
 //!  - the master playlist text without and with a URI prefix;
 //!  - the sha256 of the served bytes of every init / part / segment (`getInit` / `getPart` / `getSegment`), or null;
 //!  - `store.size`, whether the connection is visible, whether it has ended, and whether the Node call threw.
+//!
+//! Retention difference (design DD7 (1), requirement H2): Node keeps a removed segment for 3 x TD, Rust for the H2 deadline
+//! rule (`RenditionState`, covered by `hls_http.rs` V2 and the V3 peak test in `store.rs`). So two kinds of lookup leave the
+//! comparison: (i) segments and parts that are not in the current Rust window, (ii) init versions no segment of the current
+//! Rust window refers to. Every other comparison stays.
 //!
 //! Scenarios (each run with two `hls` sets, the second with `partTargetMs` 1000; Node-side `extraWindowSegments` is 0 and Rust's `windowSec` is 3 x TD):
 //!  - `pipeline_codec_change`: the events of the Rust pipeline for two FFmpeg FLVs (320x240 then 640x360): discontinuity, two
@@ -170,6 +175,16 @@ fn po(
     as_pipeline_output(Rc::clone(ro))
 }
 
+/// The Rust window of one rendition: its segments and the init versions they refer to (exceptions (i) and (ii)).
+fn window_of(r: &neolab_media_engine::hls::store::RenditionState) -> Value {
+    r.with_view(|v| {
+        json!({
+            "segs": v.segments.iter().map(|s| s.msn).collect::<Vec<_>>(),
+            "inits": v.segments.iter().map(|s| s.init_version).collect::<BTreeSet<_>>(),
+        })
+    })
+}
+
 /// The Rust store runs `ops` and returns the state after each of them (same form as the Node script's).
 async fn run_rust(ops: &[Op], h: &HlsConfig, u: &Universe) -> Vec<Value> {
     let clock = Rc::new(Cell::new(NOW));
@@ -217,15 +232,17 @@ fn state(store: &HlsStore, u: &Universe) -> Value {
     let st = store.get(CID);
     let mut s = json!({
         "size": store.size(), "visible": st.is_some(), "ended": st.as_ref().map(|s| s.ended()),
-        "threw": false, "pl": {}, "master": null, "masterP": null, "res": {},
+        "threw": false, "pl": {}, "master": null, "masterP": null, "res": {}, "win": {},
     });
     let Some(st) = st else { return s };
     let mut pl = Map::new();
     let mut res = Map::new();
+    let mut win = Map::new();
     for id in 0..=u.renditions {
         let Some(r) = st.rendition(&id.to_string()) else {
             continue;
         };
+        win.insert(id.to_string(), window_of(&r));
         pl.insert(id.to_string(), json!(render_playlist(&r.view())));
         for v in &u.inits {
             if let Some(b) = r.get_init(*v) {
@@ -250,6 +267,7 @@ fn state(store: &HlsStore, u: &Universe) -> Value {
     let entries = st.master_entries();
     s["pl"] = Value::Object(pl);
     s["res"] = Value::Object(res);
+    s["win"] = Value::Object(win);
     s["master"] = json!(render_master(&entries, ""));
     s["masterP"] = json!(render_master(&entries, "http://m/"));
     s
@@ -293,15 +311,28 @@ fn compare(
             node["pl"].get(&k).unwrap_or(&Value::Null),
             rust["pl"].get(&k).unwrap_or(&Value::Null),
         );
+        // Exceptions (ii) and (i): only the inits and segments of the current Rust window are compared.
+        let win = &rust["win"][&k];
+        let in_win = |what: &str, n: u64| {
+            win[what]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x.as_u64() == Some(n)))
+        };
         let mut keys: Vec<String> = vec![];
         for v in &u.inits {
-            keys.push(format!("{id}/init/{v}"));
+            if in_win("inits", u64::from(*v)) {
+                keys.push(format!("{id}/init/{v}"));
+            }
         }
         for (m, x) in &u.parts {
-            keys.push(format!("{id}/part/{m}.{x}"));
+            if in_win("segs", *m) {
+                keys.push(format!("{id}/part/{m}.{x}"));
+            }
         }
         for m in &u.segs {
-            keys.push(format!("{id}/seg/{m}"));
+            if in_win("segs", *m) {
+                keys.push(format!("{id}/seg/{m}"));
+            }
         }
         for key in keys {
             check(

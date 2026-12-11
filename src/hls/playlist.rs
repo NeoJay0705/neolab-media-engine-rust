@@ -28,7 +28,7 @@ pub fn part_uri(msn: u64, index: u32) -> String {
     format!("part-{msn}.{index}.m4s")
 }
 
-fn segment_duration(s: &SegmentRec) -> f64 {
+pub(crate) fn segment_duration(s: &SegmentRec) -> f64 {
     if s.complete {
         s.duration_sec
     } else {

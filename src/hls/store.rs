@@ -24,6 +24,7 @@ use std::rc::Rc;
 use bytes::Bytes;
 use serde_json::json;
 
+use super::playlist::segment_duration;
 use crate::config::HlsConfig;
 use crate::evloop::{self, TimerId};
 use crate::log::{Logger, MonoClock, mono_clock};
@@ -243,9 +244,27 @@ fn segment_bitrate(seg: &SegmentRec) -> f64 {
     js_round((bytes as f64 * 8.0) / seg.duration_sec)
 }
 
+/// Margin M (ms) added to every availability deadline of a removed segment.
+const RETIRE_MARGIN_MS: f64 = 5000.0;
+
+/// A segment removed from the playlist, readable (parts and whole segment) while the monotonic clock is at most
+/// `deadline_ms`.
 struct Retired {
     seg: SegmentRec,
-    at: i64,
+    deadline_ms: i64,
+}
+
+/// Availability bookkeeping of one window segment, kept next to `RendInner::window` (same index, same length) and never
+/// part of the playlist, a snapshot, a master entry or a store change.
+#[derive(Clone, Debug, Default)]
+struct SegAvail {
+    /// Clock (ms) at its segment end; `None` until then (and for a segment completed by `end()`).
+    listed_at: Option<i64>,
+    /// The largest sum (s) of the complete segments of the window seen after an eviction while it is listed.
+    longest: f64,
+    /// Clock (ms) of the first event after which the playlist after it exceeds 3 x TARGETDURATION (its parts are no
+    /// longer listed); cleared when a later event finds it within 3 x TARGETDURATION again.
+    parts_unlisted_at: Option<i64>,
 }
 
 /// One line of `master.m3u8` (P9 D12).
@@ -263,6 +282,8 @@ pub struct MasterEntry {
 
 struct RendInner {
     window: Vec<SegmentRec>,
+    /// `avail[k]` belongs to `window[k]`.
+    avail: Vec<SegAvail>,
     retired: Vec<Retired>,
     inits: BTreeMap<u32, (Bytes, InitInfo)>,
     /// Inits that arrived before the first segmentStart: reported with it (design P3 §3.2).
@@ -279,11 +300,20 @@ struct RendInner {
 /// Window (HLS spec §6.2.2, draft-pantos-hls-rfc8216bis-22): a segment is removed from the playlist only if the
 /// remaining complete segments still total at least W seconds (`hls.windowSec`, at least 3 x TARGETDURATION, default
 /// 3 x TARGETDURATION): the newest complete segments whose sum reaches W are kept, every older one is removed.
-/// A removed segment's media stays downloadable for another 3 x TARGETDURATION (§6.2.2: clients MUST be able to
-/// download a Partial Segment for at least three Target Durations after its EXT-X-PART tag is removed).
+///
+/// Availability of a removed segment (its parts and the whole segment; HLS spec §6.2.2: clients MUST be able to download
+/// a Partial Segment for at least three Target Durations after its EXT-X-PART tag is removed), all on the monotonic
+/// clock, derived and never set as a timer. While a segment is in the window the store records `listed_at` (clock at
+/// its segment end), `longest` (the largest sum of the complete segments of the window while it is listed) and
+/// `parts_unlisted_at` (the first part or segment-end event after which the playlist after it, by the playlist's own
+/// `segment_duration`, exceeds 3 x TARGETDURATION; cleared when a later event lists its parts again; set at removal if
+/// still empty). At removal (`evicted_at` = clock):
+/// `deadline = ceil(max(listed_at + (duration + longest) * 1000, parts_unlisted_at + 3 * TARGETDURATION * 1000,
+/// evicted_at)) + 5000` ms; the segment is readable while clock <= deadline. Expired segments are purged at every part
+/// event, every segment end and every lookup that misses the window; a purge is never timer driven.
 pub struct RenditionState {
     hls: HlsConfig,
-    /// Monotonic clock for the retired-segment grace (never a wall-clock value).
+    /// Monotonic clock for the availability of retired segments (never a wall-clock value).
     mono: MonoClock,
     pub id: String,
     pub role: RenditionRole,
@@ -313,6 +343,7 @@ impl RenditionState {
             removed: Cell::new(false),
             inner: RefCell::new(RendInner {
                 window: Vec::new(),
+                avail: Vec::new(),
                 retired: Vec::new(),
                 inits: BTreeMap::new(),
                 held_inits: Vec::new(),
@@ -397,7 +428,7 @@ impl RenditionState {
         })
     }
 
-    /// The segment `msn` from the window, else from the retired ones still within their grace.
+    /// The segment `msn` from the window, else from the retired ones whose deadline has not passed.
     fn find<R>(&self, msn: u64, f: impl FnOnce(&SegmentRec) -> R) -> Option<R> {
         let mut i = self.inner.borrow_mut();
         if let Some(w) = i.window.iter().find(|s| s.msn == msn) {
@@ -567,6 +598,7 @@ impl RenditionState {
                 i.disc_seq = d;
             }
         }
+        i.avail.push(SegAvail::default());
         i.window.push(SegmentRec {
             msn: s.msn,
             init_version: s.init_version,
@@ -596,6 +628,8 @@ impl RenditionState {
         if i.hint.is_some_and(|h| h.msn == p.msn && h.index == p.index) {
             i.hint = None;
         }
+        self.update_parts_unlisted(&mut i);
+        self.purge_retired(&mut i);
         true
     }
 
@@ -606,12 +640,15 @@ impl RenditionState {
     /// Returns the completed segment (still valid after an eviction), `None` when it is not in the window.
     fn segment_end(&self, e: &PipelineSegmentEnd) -> Option<SegmentRec> {
         let mut i = self.inner.borrow_mut();
-        let seg = i.window.iter_mut().find(|s| s.msn == e.msn)?;
+        let k = i.window.iter().position(|s| s.msn == e.msn)?;
+        let seg = &mut i.window[k];
         seg.complete = true;
         seg.duration_sec = e.duration_sec;
         seg.frame_rate = e.frame_rate;
         let done = seg.clone();
         i.last_complete_msn = i.last_complete_msn.max(e.msn as i64);
+        i.avail[k].listed_at = Some((self.mono)());
+        self.update_parts_unlisted(&mut i);
         self.evict(&mut i);
         Some(done)
     }
@@ -658,22 +695,67 @@ impl RenditionState {
             let evict_count = complete.len() - keep_min;
             for _ in 0..evict_count {
                 let seg = i.window.remove(0);
+                let mut a = i.avail.remove(0);
                 // An evicted EXT-X-DISCONTINUITY is accounted for in EXT-X-DISCONTINUITY-SEQUENCE (HLS spec §6.2.2).
                 if seg.discontinuity {
                     i.disc_seq += 1;
                 }
-                let at = (self.mono)();
-                i.retired.push(Retired { seg, at });
+                let evicted_at = (self.mono)();
+                a.parts_unlisted_at.get_or_insert(evicted_at);
+                let deadline_ms = self.deadline_ms(&seg, &a, evicted_at);
+                i.retired.push(Retired { seg, deadline_ms });
             }
+        }
+        // The window's complete set only changes here: every listed segment saw this playlist.
+        let longest: f64 = i
+            .window
+            .iter()
+            .filter(|s| s.complete)
+            .fold(0.0, |n, s| n + s.duration_sec);
+        for a in i.avail.iter_mut() {
+            a.longest = a.longest.max(longest);
         }
         self.purge_retired(i);
         Self::collect_inits(i);
     }
 
+    /// Last clock value (ms) at which a segment removed at `evicted_at` is still readable (see `RenditionState`).
+    fn deadline_ms(&self, seg: &SegmentRec, a: &SegAvail, evicted_at: i64) -> i64 {
+        let evicted = evicted_at as f64;
+        let media = a.listed_at.map_or(evicted, |l| {
+            l as f64 + (seg.duration_sec + a.longest) * 1000.0
+        });
+        let parts = a.parts_unlisted_at.map_or(evicted, |u| {
+            u as f64 + 3.0 * self.target_duration() as f64 * 1000.0
+        });
+        media.max(parts).max(evicted).ceil() as i64 + RETIRE_MARGIN_MS as i64
+    }
+
+    /// Recomputes `parts_unlisted_at` of every window segment as the playlist renders it: the parts of a segment are
+    /// listed while the sum of `segment_duration` of the later segments is at most 3 x TARGETDURATION.
+    fn update_parts_unlisted(&self, i: &mut RendInner) {
+        let now = (self.mono)();
+        let limit = 3.0 * self.target_duration() as f64;
+        let mut following = 0.0_f64;
+        for k in (0..i.window.len()).rev() {
+            if following <= limit {
+                i.avail[k].parts_unlisted_at = None;
+            } else if i.avail[k].parts_unlisted_at.is_none() {
+                i.avail[k].parts_unlisted_at = Some(now);
+            }
+            let s = &i.window[k];
+            following += segment_duration(s);
+        }
+    }
+
+    /// Drops the retired segments whose deadline has passed, and the inits nothing refers to any more.
     fn purge_retired(&self, i: &mut RendInner) {
-        let grace_ms = (3 * self.target_duration() * 1000) as i64;
         let t = (self.mono)();
-        i.retired.retain(|r| t - r.at <= grace_ms);
+        let before = i.retired.len();
+        i.retired.retain(|r| t <= r.deadline_ms);
+        if i.retired.len() != before {
+            Self::collect_inits(i);
+        }
     }
 
     fn collect_inits(i: &mut RendInner) {
@@ -696,6 +778,16 @@ impl RenditionState {
         for v in drop {
             i.inits.remove(&v);
         }
+    }
+
+    /// Seconds of media held: the complete window segments, the parts of the open segment and the retired segments.
+    /// No lookup (a lookup purges). Test accessor for the H3 peak.
+    #[cfg(test)]
+    fn held_media_sec(&self) -> f64 {
+        let i = self.inner.borrow();
+        let window: f64 = i.window.iter().map(segment_duration).sum();
+        let retired: f64 = i.retired.iter().map(|r| r.seg.duration_sec).sum();
+        window + retired
     }
 
     /// Media sequence and discontinuity sequence of the window (what `view()` says), for `segmentEnd` changes.
@@ -827,7 +919,7 @@ impl ConnectionState {
 pub struct StoreOptions {
     pub hls: HlsConfig,
     pub logger: Option<Logger>,
-    /// Monotonic milliseconds for the retired-segment grace (R1.7); default: [`mono_clock`]. Differences only.
+    /// Monotonic milliseconds for the availability of retired segments (R1.7); default: [`mono_clock`]. Differences only.
     pub mono: Option<MonoClock>,
 }
 
@@ -1434,5 +1526,78 @@ impl HlsStore {
         for id in ids {
             self.inner.mark_dirty(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H3 peak (design §3, V3): real-time feed, constant 2 s segments of four 500 ms parts, the clock advances 500 ms per
+    /// part and the segment end is at the clock of its last part. Held media is measured after every event.
+    fn peak(td: u64, window_sec: u64) -> f64 {
+        let clock = Rc::new(Cell::new(1_000_000i64));
+        let mono: MonoClock = {
+            let c = Rc::clone(&clock);
+            Rc::new(move || c.get())
+        };
+        let hls = HlsConfig {
+            part_target_ms: 500,
+            segment_target_ms: 2000,
+            max_segment_duration_sec: td,
+            window_sec,
+            hold_timeout_ms: None,
+            retention_ms: 60000,
+        };
+        let r = RenditionState::new(hls, mono, "0".into(), RenditionRole::Source, None, None);
+        let segments = 10 * window_sec / 2 + 10; // at least 10 x W seconds of media
+        let mut peak = 0.0_f64;
+        for msn in 0..segments {
+            r.segment_start(&PipelineSegmentStart {
+                msn,
+                init_version: 0,
+                discontinuity: false,
+                program_date_time: 0,
+                disc_before: None,
+            });
+            peak = peak.max(r.held_media_sec());
+            for index in 0..4u32 {
+                clock.set(clock.get() + 500);
+                assert!(r.part(&PipelinePart {
+                    msn,
+                    index,
+                    duration_sec: 0.5,
+                    independent: index == 0,
+                    bytes: Bytes::from_static(b"x"),
+                    gap: false,
+                }));
+                peak = peak.max(r.held_media_sec());
+            }
+            r.segment_end(&PipelineSegmentEnd {
+                msn,
+                duration_sec: 2.0,
+                frame_rate: 0.0,
+                gap: false,
+            })
+            .expect("in the window");
+            peak = peak.max(r.held_media_sec());
+        }
+        peak
+    }
+
+    /// TD 4, W 30: media deadline a + (2 + longest 30) + 5 = a + 37 dominates (a = the segment end that lists it); it is
+    /// kept at t = a + 37 and the segment started at a - 2: 39 s.
+    #[test]
+    fn peak_td4_w30_is_39_s() {
+        let p = peak(4, 30);
+        assert!((p - 39.0).abs() < 1e-6, "{p}");
+    }
+
+    /// TD 12, W 60: the playlist after it exceeds 36 s at the part event a + 36.5 (parts unlisted there), part deadline
+    /// a + 36.5 + 36 + 5 = a + 77.5, started at a - 2: 79.5 s.
+    #[test]
+    fn peak_td12_w60_is_79_5_s() {
+        let p = peak(12, 60);
+        assert!((p - 79.5).abs() < 1e-6, "{p}");
     }
 }

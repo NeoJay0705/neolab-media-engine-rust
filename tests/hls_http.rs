@@ -1027,41 +1027,160 @@ async fn nothing_is_evicted_while_the_remaining_segments_would_total_lt_3_x_targ
     .await;
 }
 
-/// `evicted media stays downloadable for 3 x TARGETDURATION (spec §6.2.2), then 404; unused init versions are dropped` (hls-http.test.ts:472)
+/// Real-time feed of segment `m` (parts of 500 ms): the clock advances 500 ms per part, the segment end is at the clock
+/// of its last part, then segment `m + 1` starts (same clock).
+fn feed(f: &HlsFixture, p: &Producer, m: u64, parts: u32, next: SegOpts) {
+    for i in 0..parts {
+        f.clock.set(f.clock.get() + 500);
+        p.part(m, i);
+    }
+    p.segment_end(m, f64::from(parts) * 0.5);
+    p.segment_start(m + 1, next);
+}
+
+/// Asserts that segment `msn` and its part 0 are served at the clock `deadline` and are 404 at `deadline + 1` ms.
+async fn assert_deadline(f: &HlsFixture, msn: u64, deadline: i64) {
+    f.clock.set(deadline);
+    assert_eq!(g(f, &url(&format!("seg-{msn}.m4s"))).await.status, 200);
+    assert_eq!(g(f, &url(&format!("part-{msn}.0.m4s"))).await.status, 200);
+    f.clock.set(deadline + 1);
+    assert_eq!(g(f, &url(&format!("seg-{msn}.m4s"))).await.status, 404);
+    assert_eq!(g(f, &url(&format!("part-{msn}.0.m4s"))).await.status, 404);
+}
+
+async fn start_rt(td: u64, window_sec: u64) -> (Fx, i64) {
+    let s = setup(&[("maxSegmentDurationSec", td), ("windowSec", window_sec)]).await;
+    s.1.init(0);
+    s.1.segment_start(0, SegOpts::default());
+    let t0 = s.0.clock.get();
+    (s, t0)
+}
+
+/// V2 (a) (replaces `evicted media stays downloadable for 3 x TARGETDURATION (spec §6.2.2), then 404; unused init
+/// versions are dropped`, hls-http.test.ts:472): the part deadline dominates. TD 4, W 12, 2 s segments of four 500 ms
+/// parts, real time from t0 (segment m ends at a_m = t0 + 2000 (m + 1)).
+///
+/// Hand computation for segment 0. Segments 0..5 end with window sums 2, 4 .. 12 (>= W, nothing evicted: removing
+/// segment 0 would leave 10 < 12). At the end of segment 6 (a_6 = t0 + 14000) the sum is 14; the newest 6 segments reach
+/// 12, so segment 0 is evicted at evicted_at = t0 + 14000. listed_at = a_0 = t0 + 2000; longest = 12 (largest window sum
+/// after an evict while listed). Media deadline = listed_at + (2 + 12) * 1000 = t0 + 16000. The playlist after segment 0
+/// is segments 1..6 = 12 s, which never exceeds 3 x TD = 12 s before the eviction, so parts_unlisted_at is set at the
+/// eviction: t0 + 14000; part deadline = t0 + 14000 + 12000 = t0 + 26000. Floor evicted_at = t0 + 14000.
+/// deadline = ceil(max(t0 + 16000, t0 + 26000, t0 + 14000)) + 5000 = t0 + 31000.
 #[tokio::test]
-async fn evicted_media_stays_downloadable_for_3_x_targetduration_spec_6_2_2_then_404_unused_init_versions_are_dropped()
+async fn availability_a_td4_w12_the_part_deadline_dominates() {
+    run(5000, async {
+        let ((f, p), t0) = start_rt(4, 12).await;
+        for m in 0..=6u64 {
+            feed(&f, &p, m, 4, SegOpts::default());
+        }
+        assert_eq!(f.clock.get(), t0 + 14000);
+        assert_eq!(g(&f, &url("seg-1.m4s")).await.status, 200); // in the window (1..6)
+        assert_deadline(&f, 0, t0 + 31000).await;
+        f.stop().await;
+    })
+    .await;
+}
+
+/// V2 (b): the media deadline dominates and longest (33) is not W (31). TD 3, W 31, 3 s segments of six 500 ms parts,
+/// segment m ends at a_m = t0 + 3000 (m + 1).
+///
+/// Hand computation for segment 0. Window sums after each evict: 3, 6 .. 33 (11 segments at the end of segment 10: 33 >=
+/// 31, and 10 segments are 30 < 31, so nothing is evicted). At the end of segment 11 (a_11 = t0 + 36000) the sum is 36,
+/// the newest 11 segments reach 31, segment 0 is evicted: evicted_at = t0 + 36000. listed_at = t0 + 3000, longest = 33.
+/// Media deadline = t0 + 3000 + (3 + 33) * 1000 = t0 + 39000 (with W instead of 33 it would be t0 + 37000). The playlist
+/// after segment 0 first exceeds 3 x TD = 9 s at the first part of segment 4 (segments 1..3 = 9 s + 0.5 s): at clock
+/// t0 + 12000 + 500 = t0 + 12500, so the part deadline is t0 + 12500 + 9000 = t0 + 21500. Floor t0 + 36000.
+/// deadline = ceil(max(t0 + 39000, t0 + 21500, t0 + 36000)) + 5000 = t0 + 44000.
+#[tokio::test]
+async fn availability_b_td3_w31_the_media_deadline_dominates_with_the_measured_longest_playlist() {
+    run(5000, async {
+        let ((f, p), t0) = start_rt(3, 31).await;
+        for m in 0..=11u64 {
+            feed(&f, &p, m, 6, SegOpts::default());
+        }
+        assert_eq!(f.clock.get(), t0 + 36000);
+        assert_eq!(g(&f, &url("seg-1.m4s")).await.status, 200); // in the window (1..11)
+        assert_deadline(&f, 0, t0 + 44000).await;
+        f.stop().await;
+    })
+    .await;
+}
+
+/// V2 (c): the floor evicted_at + 5000 dominates. TD 12, W 120, sixty 2 s segments (0..59) then one 10 s segment (60,
+/// twenty 500 ms parts). Segment m < 60 ends at a_m = t0 + 2000 (m + 1); segment 60 starts at t0 + 120000 and ends at
+/// t0 + 130000.
+///
+/// Hand computation for segment 0. Window sums after each evict: 2, 4 .. 120 (nothing evicted: at 59 the sum is exactly
+/// W). At the end of segment 60 the sum is 130; the newest segments reaching 120 are 60 (10 s) and 5..59 (110 s), so
+/// segments 0..4 are evicted at evicted_at = t0 + 130000. listed_at = t0 + 2000, longest = 120. Media deadline = t0 +
+/// 2000 + (2 + 120) * 1000 = t0 + 124000. The playlist after segment 0 first exceeds 3 x TD = 36 s at the first part of
+/// segment 19 (segments 1..18 = 36 s + 0.5 s): t0 + 38000 + 500 = t0 + 38500, part deadline = t0 + 38500 + 36000 = t0 +
+/// 74500. deadline = ceil(max(t0 + 124000, t0 + 74500, t0 + 130000)) + 5000 = t0 + 135000.
+#[tokio::test]
+async fn availability_c_td12_w120_the_floor_evicted_at_plus_5_s_dominates() {
+    run(5000, async {
+        let ((f, p), t0) = start_rt(12, 120).await;
+        for m in 0..60u64 {
+            feed(&f, &p, m, 4, SegOpts::default());
+        }
+        assert_eq!(f.clock.get(), t0 + 120000);
+        assert_eq!(g(&f, &url("seg-0.m4s")).await.status, 200); // nothing evicted yet
+        feed(&f, &p, 60, 20, SegOpts::default());
+        assert_eq!(f.clock.get(), t0 + 130000);
+        assert_eq!(g(&f, &url("seg-5.m4s")).await.status, 200); // in the window (5..60)
+        assert_deadline(&f, 0, t0 + 135000).await;
+        // Segment 4 (evicted by the same segment end): listed_at = t0 + 10000, media deadline = t0 + 10000 + (2 + 120) *
+        // 1000 = t0 + 132000 > floor t0 + 130000, part deadline t0 + 46500 + 36000 = t0 + 82500: deadline t0 + 137000.
+        assert_deadline(&f, 4, t0 + 137000).await;
+        f.stop().await;
+    })
+    .await;
+}
+
+/// V2 (d): a codec change. TD 4, W 12, 2 s segments: segments 0..2 use init 0, segment 3 on (discontinuity) init 1.
+/// Segment m ends at a_m = t0 + 2000 (m + 1) and the segment end of m >= 6 evicts segment m - 6.
+///
+/// Hand computation. Each of 0, 1, 2 is evicted when the playlist after it is still <= 3 x TD (segments m-5..m = 12 s),
+/// so parts_unlisted_at is the eviction clock e and the part deadline e + 12000 dominates (media deadline a_k + (2 + 12)
+/// * 1000 = e + 2000 at most, floor e): deadline = e + 12000 + 5000. Segment 0: e = a_6 = t0 + 14000,
+/// deadline t0 + 31000. Segment 1: e = a_7 = t0 + 16000, deadline t0 + 33000. Segment 2: e = a_8 = t0 + 18000,
+/// deadline t0 + 35000 (media deadline a_2 + 14000 = t0 + 20000). Init 0 is referenced by segments 0..2 only, so it is
+/// served up to t0 + 35000 and dropped once segment 2 is purged.
+#[tokio::test]
+async fn availability_d_codec_change_the_old_init_is_served_while_its_last_retired_segment_is_then_dropped()
  {
     run(5000, async {
-        let (f, p) = run_window(0).await;
-        for m in 0..6u64 {
-            if m == 0 {
+        let ((f, p), t0) = start_rt(4, 12).await;
+        for m in 0..=8u64 {
+            let next = if m == 2 {
                 p.init(1);
-            }
-            p.complete_with(
-                m,
-                4,
-                CompleteOpts {
-                    next: plan(m),
-                    ..Default::default()
-                },
-            );
+                seg(1, true)
+            } else if m > 2 {
+                seg(1, false)
+            } else {
+                SegOpts::default()
+            };
+            feed(&f, &p, m, 4, next);
         }
-        // segment 0 was evicted (window 3..5), but is still served within the grace period
-        assert_eq!(g(&f, &url("part-0.0.m4s")).await.status, 200);
-        assert_eq!(g(&f, &url("seg-0.m4s")).await.status, 200);
+        assert_eq!(f.clock.get(), t0 + 18000);
+        // window 3..8; segments 0..2 are retired
+        assert_eq!(g(&f, &url("seg-3.m4s")).await.status, 200);
         assert_eq!(g(&f, &url("init-0.mp4")).await.status, 200);
-        f.clock.set(f.clock.get() + 6000 + 1); // 3 x TD
-        assert_eq!(g(&f, &url("part-0.0.m4s")).await.status, 404);
+        // segments 0 and 1 expired (deadlines t0 + 31000 and t0 + 33000); segment 2 and init 0 stay
+        f.clock.set(t0 + 33001);
         assert_eq!(g(&f, &url("seg-0.m4s")).await.status, 404);
-        assert_eq!(g(&f, &url("part-3.0.m4s")).await.status, 200); // in the window
-        p.complete_with(
-            6,
-            4,
-            CompleteOpts {
-                next: plan(6),
-                ..Default::default()
-            },
-        ); // eviction runs: init-0 no longer referenced
+        assert_eq!(g(&f, &url("seg-1.m4s")).await.status, 404);
+        assert_eq!(g(&f, &url("seg-2.m4s")).await.status, 200);
+        assert_eq!(g(&f, &url("init-0.mp4")).await.status, 200);
+        // at its deadline segment 2 and its init are served, one ms later both are gone
+        f.clock.set(t0 + 35000);
+        assert_eq!(g(&f, &url("seg-2.m4s")).await.status, 200);
+        assert_eq!(g(&f, &url("part-2.0.m4s")).await.status, 200);
+        assert_eq!(g(&f, &url("init-0.mp4")).await.status, 200);
+        f.clock.set(t0 + 35001);
+        assert_eq!(g(&f, &url("seg-2.m4s")).await.status, 404); // purges segment 2
+        assert_eq!(g(&f, &url("part-2.0.m4s")).await.status, 404);
         assert_eq!(g(&f, &url("init-0.mp4")).await.status, 404);
         assert_eq!(g(&f, &url("init-1.mp4")).await.status, 200);
         f.stop().await;
