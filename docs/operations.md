@@ -183,11 +183,11 @@ The repository's `Dockerfile` builds one image for `transcode.encoder` `none`, `
 Build from a release tag (private services pin the tag, Node requirements R15.5):
 
 ```bash
-git checkout v0.2.0
-docker build -t neolab-media-engine:v0.2.0 .
+git checkout v0.3.0
+docker build -t neolab-media-engine:v0.3.0 .
 # optional: pin the base images
 docker build --build-arg RUST_IMAGE=rust:1.98.1-trixie@sha256:<digest> \
-  --build-arg RUNTIME_IMAGE=debian:trixie-slim@sha256:<digest> -t neolab-media-engine:v0.2.0 .
+  --build-arg RUNTIME_IMAGE=debian:trixie-slim@sha256:<digest> -t neolab-media-engine:v0.3.0 .
 ```
 
 Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit; the image sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`; on Kubernetes the NVIDIA device plugin):
@@ -195,7 +195,7 @@ Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit
 ```bash
 docker run -d --name engine --network host --stop-timeout <seconds> \
   -v /etc/neolab-media-engine:/etc/neolab-media-engine:ro \
-  neolab-media-engine:v0.2.0
+  neolab-media-engine:v0.3.0
 ```
 
 - Ports: inside the container use ports ≥ 1024 (a non-root process cannot bind lower ports where `net.ipv4.ip_unprivileged_port_start` is not lowered, as on Kubernetes); expose 443 for RTMPS through the L4 LB or a port mapping. With port mappings (`-p`) instead of the host network, listeners must bind `0.0.0.0` and `advertise.*` must name the addresses reachable from outside.

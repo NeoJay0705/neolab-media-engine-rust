@@ -4,14 +4,18 @@ Visible means: the external contracts (hook, lifecycle events, control API, meta
 objects, health, metrics, TLS, config schema and path, `--config` flag) and process behaviour (exit codes, log lines and
 fields, signals, resource limits, child processes). Operator details: `docs/operations.md`.
 
-## Unreleased
+## 0.3.0 — 2026-12-12
 
-HLS window and retention (`docs/20261210-1653_hls-retention_requirements.md`).
+HLS window and retention (`docs/20261210-1653_hls-retention_requirements.md`). Config change: a config that sets
+`hls.extraWindowSegments` fails at start; set `hls.windowSec` instead. Rolling back to `v0.2.0` needs the config back
+as well (`v0.2.0` rejects `hls.windowSec` as an unknown key). No dependency or image change.
 
 | Commit | Change | Visible effect |
 |---|---|---|
 | `88d9eb9` | Window by seconds; `hls.extraWindowSegments` removed (H1, H5) | New key `hls.windowSec` (integer seconds, default 3 × `hls.maxSegmentDurationSec`, at least that, at most 2147483; not reloadable, a reload lists it in `ignored`): the playlist lists the newest complete segments whose sum reaches it. A config that sets `hls.extraWindowSegments` fails the config check (`hls.extraWindowSegments: unknown key`); replace `extraWindowSegments: n` by `windowSec` (for example 3 × TD + n × S) |
 | `9142c29` | Availability after a segment leaves the playlist (H2, H3) | A removed segment and its parts stay readable until the HLS availability deadlines (rfc8216bis-22 §6.2.2) plus 5 s instead of a fixed 3 × TD; memory bound and examples in `docs/operations.md` §6 |
+| `a8a47e6` | Longest playlist counted only for listed segments (review fix) | None |
+| (this release) | Version 0.3.0 | None |
 
 ## 0.2.0 — 2026-12-09
 
