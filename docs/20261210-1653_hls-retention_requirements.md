@@ -1,8 +1,8 @@
 # HLS retention — Requirements
 
-Status: REVIEWED round 5 (2026-12-11). The read-only review (review-agent-neon) decided every open item at the user's
-request (user, 2026-12-11); the main agent checked the findings and decisions against the cited sources and accepted
-them (§6). Waiting for the user to confirm; then the design follows.
+Status: CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
+every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Next: the
+design.
 
 ## 1. Goal
 
@@ -54,6 +54,10 @@ Examples at 6.17 Mbit/s per rendition (0.77 MB per second of media), S 2, P 0.5:
 | TD 12, `extraWindowSegments` 12 (nex-stream today, W 60 by H5) | 102 s | 79.5 s (61 MB) | Partial Segments |
 | TD 4, W 30 (nex-stream GOP 2 s profile; today `extraWindowSegments` 18) | 66 s | 39 s (30 MB) | Media Segments (L + 2S) |
 
+S is the real segment length, not a setting (F2). Under the GOP 2 s profile (`segmentTargetMs` 1000) a strict 2 s
+keyframe interval gives S = 2; frame jitter, an extra keyframe (scene switch) or a 1 s encoder make it vary between
+about 1 and 3 s, and S_max ≤ TD = 4 bounds it: at most max(30 + 3 × 4, 6 × 4 + 4 + 0.5) + 5 = 47 s (36 MB).
+
 ## 4. Out of scope
 
 Retention of closed connections (`hls.retentionMs`); recording buffers; the EXT-X-PART listing length (F4; shortening
@@ -89,3 +93,5 @@ only for W above 3 × TD); R-2 unit error in the `extraWindowSegments` mapping; 
 `extraWindowSegments`; R-4 upper limit and reload of W; R-5 the 2W + 2S formula and P3 figures superseded; R-6 fact
 citations (§4.1, F5 wording, LL-HLS readers); R-7 CDN cache source line; R-8 precision of P1, P2 and old facts; R-9
 facts and text not needed (old F4, F11, nex-stream arithmetic, RFC 8216 basis) removed. Decisions in §5.
+Round 6 (2026-12-11): the user agreed and asked what 39 s is in memory (about 30 MB per 6.17 Mbit/s rendition, media
+bytes, H3 bound) and what L, S and P are and S under the GOP 2 s profile; the varying-S bound of that profile added.
