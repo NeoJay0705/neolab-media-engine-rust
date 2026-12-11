@@ -1,8 +1,8 @@
 # HLS retention — Requirements
 
-Status: PENDING (2026-12-10, user): recorded for the next engine requirement; not confirmed, not scheduled. When it is
-picked up, the facts of §2 are re-checked against the code of that time, the main agent decides §5 at the review
-(user, 2026-12-10), the user confirms, and the design follows.
+Status: GATHERING round 3 (2026-12-11, user started it). Facts of §2 re-checked on 2026-12-11; §5b waits for the
+user. Then the read-only review runs, the main agent decides §5 at the review (user, 2026-12-10), the user confirms,
+and the design follows.
 
 ## 1. Goal
 
@@ -23,6 +23,10 @@ internals. This replaces the current rule (§2 F1). User statement (2026-12-10):
 | F5 | nex-stream serves viewers its own playlists from the metadata, W = max(`window_secs` 30, 3 × TD), never older than the engine's oldest segment, and sets `extraWindowSegments` 12 with TD 12; a segment leaves the viewer playlist (extra × S − (W − 3 × TD)) seconds before it leaves the engine window. With TD 12 that is 24 s + the 36 s grace = 60 s after removal, against 38 s required by F3 (about 22 s per rendition kept without a reader). Its pending GOP 2 s requirement (TD 4, extra 18, W 30) gives 30 s against 32 s | nex-stream `services/playlist/src/render.rs`, `deploy/base/engine/config.json.tmpl`, `docs/stream-platform_gop2s-profile_requirements.md` |
 | F6 | Readers of the engine's segment memory: live viewers (playlist range), viewers holding an older playlist (after removal), LL-HLS viewers (the open segment's parts), metadata snapshots (the window). Not readers: recording uploads (own buffer `recording.maxBufferBytes`), longer DVR (nex-stream S4 serves it from storage), closed connections (kept `hls.retentionMs` as a whole) | `src/recording/`; nex-stream S4 design |
 | F7 | `hls.extraWindowSegments` is a documented configuration key (external contract, PC-2) | `docs/operations.md` §6; `config.example.json` |
+| F8 | The listed range is not exactly W: the engine (and the nex-stream playlist server) adds complete segments from the newest until their sum reaches W, so it lists between W and W + S of complete segments, plus the open segment. The longest playlist that contains a segment is therefore up to about W + 2S, and F3 asks for its duration plus that | `src/hls/store.rs` (`evict`); nex-stream `services/playlist/src/render.rs` |
+| F9 | The current fixed grace 3 × TD is shorter than F3 for viewers of the engine's own playlists (F3 asks for S + a playlist of at least 3 × TD). The code comment cites the draft rule for Partial Segments (3 target durations), not the segment rule | `src/hls/store.rs:279-282`, `purge_retired` |
+| F10 | The grace is measured on the monotonic wall clock, the window in media seconds. Retired segments are purged only at a segment end or a lookup, so they can stay up to one segment longer than the grace | `src/hls/store.rs` (`evict`, `find`, `purge_retired`) |
+| F11 | The nex-stream follow-up and its GOP 2 s addendum exist on nex-stream `origin/main` (`3c09fb4`, `7c139f5`); the local nex-stream checkout is behind it | nex-stream git |
 
 ## 3. Requirements (draft)
 
@@ -50,6 +54,16 @@ pending GOP 2 s requirement) follow in nex-stream once this exists.
 | Q2 | `extraWindowSegments` after the change: accepted and mapped to W = 3 × TD + extra × `segmentTargetMs`; or accepted and ignored with a warning; or rejected (breaks PC-2) | Mapped, deprecated in the docs |
 | Q3 | Default W | 3 × TD, the current default window, so default memory stays about the same |
 
+## 5b. Gathering round 3: items for the user (2026-12-11)
+
+| # | Item | Recommendation |
+|---|---|---|
+| P1 | H2 ("own duration plus W") is shorter than F3 by up to 2S, because the playlist is longer than W (F8) | H2 becomes: a removed segment stays readable for its own duration plus the duration of the longest playlist the engine listed it in (measured, not set). Cost: about one S more per rendition on average |
+| P2 | H3 "at most 2W + 2S" cannot hold together with H1 and F3: with P1 the average is about 2W + 3S, the worst case (overshoot, open segment, segment-sized removal and purge steps, F8, F10) about 2W + 6S | H3 becomes: the average is about 2W + 3S; `docs/operations.md` §6 gives the worst-case bound derived in the design, as it does today |
+| P3 | Input to Q2: today extra segments lengthen the window but not the grace; under H2 the grace follows W. Mapping nex-stream's `extraWindowSegments` 12 (TD 12, S 2) gives W 60 and on average about 2W + 3S = 126 s of media per rendition instead of about 99 s today (61 s window, 1 s open, 36 s grace), until nex-stream changes its config (its N1). Ignoring it gives W 36 (about 78 s), which is what nex-stream's playlists need today | Decided with Q2 at the review |
+| P4 | Input bursts (an encoder sending a backlog faster than real time) make the wall-clock grace (F10) hold more media than the formula; the current rule has the same property | Keep the wall-clock grace (F3 is about time); `docs/operations.md` §6 states the real-time input assumption |
+| P5 | A configured W below 3 × TD | A configuration error at start, like the existing `maxSegmentDurationSec` check |
+
 ## 6. Review log
 
 Round 1 (2026-12-10): drafted by the main agent from the user's statement and the analysis of the same day.
@@ -58,3 +72,5 @@ Follow-up in nex-stream (pending, starts after an engine release with this requi
 `docs/stream-platform_engine-window_requirements.md` sets the window from its viewer playlists (user, 2026-12-10).
 Round 2 (2026-12-10): §5 Q1 gets the segment target trade-off (recording PUT cost against TD margin and non-LL
 latency) as input to the decision (user).
+Round 3 (2026-12-11): the user started the requirement. F1–F7 re-checked against `cf91554` (no `src` change since
+they were written): they hold. F8–F11 added; §5b lists the corrections found (P1–P5), pending the user.
