@@ -417,6 +417,7 @@ pub async fn start_hub_server(o: HubFixtureOptions) -> HubFixture {
     let logger = logger_to(&logs);
     let mut cfg = hls();
     cfg.max_segment_duration_sec = 1;
+    cfg.window_sec = 3;
     if let Some(f) = &o.hls {
         f(&mut cfg);
     }

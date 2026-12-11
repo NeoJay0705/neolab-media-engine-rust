@@ -139,6 +139,16 @@ struct Pair {
     outs: Vec<Rc<dyn PipelineOutput>>,
 }
 
+/// The Rust engine rejects `hls.extraWindowSegments` (removed); Node needs it at 0 (its store never evicts without it).
+fn rust_config(c: &Value) -> Value {
+    let mut c = c.clone();
+    c["hls"]
+        .as_object_mut()
+        .unwrap()
+        .remove("extraWindowSegments");
+    c
+}
+
 fn config(shield: bool) -> Value {
     let mut http = json!({ "host": "127.0.0.1", "port": 0 });
     if shield {
@@ -168,7 +178,7 @@ impl Pair {
         let logger = create_logger(Some(Rc::new(|_: &str| {})), None, None);
         let cfgs: Vec<Rc<_>> = configs
             .iter()
-            .map(|c| Rc::new(parse_config(c).unwrap()))
+            .map(|c| Rc::new(parse_config(&rust_config(c)).unwrap()))
             .collect();
         let store = HlsStore::new(StoreOptions {
             hls: cfgs[0].hls.clone(),

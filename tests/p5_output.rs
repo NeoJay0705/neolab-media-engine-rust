@@ -216,6 +216,7 @@ fn setup() -> Rig {
     let logger = create_logger(Some(Rc::new(|_: &str| {})), None, None);
     let mut cfg = hls();
     cfg.max_segment_duration_sec = 1;
+    cfg.window_sec = 3;
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
@@ -474,7 +475,10 @@ fn flv(name: &str) -> &'static Vec<FlvTag> {
 
 fn ffmpeg_hub() -> HubFixtureOptions {
     HubFixtureOptions {
-        hls: Some(Box::new(|h| h.max_segment_duration_sec = 12)),
+        hls: Some(Box::new(|h| {
+            h.max_segment_duration_sec = 12;
+            h.window_sec = 36;
+        })),
         t: 1,
         ..Default::default()
     }

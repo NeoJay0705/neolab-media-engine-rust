@@ -30,7 +30,6 @@
     "partTargetMs": 500,
     "segmentTargetMs": 2000,
     "maxSegmentDurationSec": 12,
-    "extraWindowSegments": 0,
     "retentionMs": 60000
   },
   "control": {

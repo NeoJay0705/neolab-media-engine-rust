@@ -73,6 +73,7 @@ async fn metadata_subscription_responses_are_dropped_when_they_end() {
             let logger = logger_to(&logs);
             let mut cfg = hls();
             cfg.max_segment_duration_sec = 1;
+            cfg.window_sec = 3;
             let store = HlsStore::new(StoreOptions {
                 hls: cfg,
                 logger: Some(logger.clone()),

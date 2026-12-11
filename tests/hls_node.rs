@@ -12,7 +12,7 @@
 //!  - the sha256 of the served bytes of every init / part / segment (`getInit` / `getPart` / `getSegment`), or null;
 //!  - `store.size`, whether the connection is visible, whether it has ended, and whether the Node call threw.
 //!
-//! Scenarios (each run with two `hls` sets, the second with `extraWindowSegments` 2 and `partTargetMs` 1000):
+//! Scenarios (each run with two `hls` sets, the second with `partTargetMs` 1000; Node-side `extraWindowSegments` is 0 and Rust's `windowSec` is 3 x TD):
 //!  - `pipeline_codec_change`: the events of the Rust pipeline for two FFmpeg FLVs (320x240 then 640x360): discontinuity, two
 //!    inits; the clock moves 200 ms per operation, so retired segments expire; ended; retention expiry;
 //!  - `rig_two_renditions`: the scheduler / rendition rig (primary + delayed follower, two timestamp jumps, the follower joins at
@@ -112,7 +112,7 @@ fn universe_json(u: &Universe) -> Value {
 fn hls_json(h: &HlsConfig) -> Value {
     json!({
         "partTargetMs": h.part_target_ms, "segmentTargetMs": h.segment_target_ms,
-        "maxSegmentDurationSec": h.max_segment_duration_sec, "extraWindowSegments": h.extra_window_segments,
+        "maxSegmentDurationSec": h.max_segment_duration_sec, "extraWindowSegments": 0,
         "retentionMs": h.retention_ms,
     })
 }
@@ -756,8 +756,8 @@ async fn hls_store_and_playlists_equal_node_after_every_operation() {
         ];
         let base = hls();
         let sets = [
-            HlsConfig { max_segment_duration_sec: 2, retention_ms: RETENTION_MS, ..base.clone() },
-            HlsConfig { max_segment_duration_sec: 2, retention_ms: RETENTION_MS, extra_window_segments: 2, part_target_ms: 1000, ..base },
+            HlsConfig { max_segment_duration_sec: 2, window_sec: 6, retention_ms: RETENTION_MS, ..base.clone() },
+            HlsConfig { max_segment_duration_sec: 2, window_sec: 6, retention_ms: RETENTION_MS, part_target_ms: 1000, ..base },
         ];
         let mut runs = Vec::new();
         let mut meta = Vec::new();

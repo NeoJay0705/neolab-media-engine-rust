@@ -183,6 +183,7 @@ fn engine(f: &HubFixture, cid: &str) -> String {
 
 fn hls4(h: &mut neolab_media_engine::config::HlsConfig) {
     h.max_segment_duration_sec = 4;
+    h.window_sec = 12;
 }
 
 fn ver(f: &HubFixture, cid: &str) -> Option<u64> {
@@ -214,6 +215,7 @@ async fn a_non_reading_client_queue_stops_growing_after_reading_resumes_stream_f
             backlog_threshold_bytes: Some(THRESHOLD),
             hls: Some(Box::new(|h| {
                 h.max_segment_duration_sec = 4;
+                h.window_sec = 12;
                 h.retention_ms = 200;
             })),
             ..Default::default()

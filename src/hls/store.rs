@@ -277,7 +277,8 @@ struct RendInner {
 /// Per-connection output state of ONE rendition, fed by one pipeline (design §6.2, §6.4, §6.6; P9 D12).
 ///
 /// Window (HLS spec §6.2.2, draft-pantos-hls-rfc8216bis-22): a segment is removed from the playlist only if the
-/// remaining complete segments still total at least 3 x TARGETDURATION; `extraWindowSegments` more are kept on top.
+/// remaining complete segments still total at least W seconds (`hls.windowSec`, at least 3 x TARGETDURATION, default
+/// 3 x TARGETDURATION): the newest complete segments whose sum reaches W are kept, every older one is removed.
 /// A removed segment's media stays downloadable for another 3 x TARGETDURATION (§6.2.2: clients MUST be able to
 /// download a Partial Segment for at least three Target Durations after its EXT-X-PART tag is removed).
 pub struct RenditionState {
@@ -644,7 +645,7 @@ impl RenditionState {
             .filter(|s| s.complete)
             .map(|s| s.duration_sec)
             .collect();
-        let need = 3.0 * self.target_duration() as f64;
+        let need = self.hls.window_sec as f64;
         let mut sum = 0.0_f64;
         let mut keep_min = 0usize;
         let mut k = complete.len();
@@ -654,9 +655,8 @@ impl RenditionState {
             keep_min += 1;
         }
         if sum >= need {
-            let evict_count =
-                complete.len() as i64 - (keep_min as i64 + self.hls.extra_window_segments as i64);
-            for _ in 0..evict_count.max(0) {
+            let evict_count = complete.len() - keep_min;
+            for _ in 0..evict_count {
                 let seg = i.window.remove(0);
                 // An evicted EXT-X-DISCONTINUITY is accounted for in EXT-X-DISCONTINUITY-SEQUENCE (HLS spec §6.2.2).
                 if seg.discontinuity {

@@ -68,7 +68,6 @@ pub async fn start_hls_with(o: HlsOptions) -> HlsFixture {
         ("partTargetMs", 500u64),
         ("segmentTargetMs", 2000),
         ("maxSegmentDurationSec", 4),
-        ("extraWindowSegments", 0),
         ("holdTimeoutMs", 300),
         ("retentionMs", 60000),
     ] {

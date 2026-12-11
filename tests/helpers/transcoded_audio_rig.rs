@@ -40,7 +40,7 @@ fn hls() -> HlsConfig {
         part_target_ms: 500,
         segment_target_ms: 2000,
         max_segment_duration_sec: 12,
-        extra_window_segments: 0,
+        window_sec: 36,
         hold_timeout_ms: None,
         retention_ms: 60000,
     }

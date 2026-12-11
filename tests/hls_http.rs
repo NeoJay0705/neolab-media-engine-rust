@@ -282,7 +282,7 @@ async fn a_discontinuity_renders_discontinuity_a_new_map_and_program_date_time_b
 #[tokio::test]
 async fn parts_are_listed_only_for_segments_within_3_x_targetduration_of_the_playlist_end() {
     run(5000, async {
-        let (f, p) = setup(&[("maxSegmentDurationSec", 2), ("extraWindowSegments", 10)]).await;
+        let (f, p) = setup(&[("maxSegmentDurationSec", 2), ("windowSec", 26)]).await;
         p.up_to(6); // segments 0..5 complete (2 s each), 6 open
         let l = lines(&g(&f, &url(PL)).await.text());
         let parts_of = |m: u32| {
@@ -882,7 +882,11 @@ async fn hls_skip_is_ignored_can_skip_until_is_not_advertised() {
 // ---------------------------------------------------------------- V3 window (§6.2)
 
 async fn run_window(extra: u64) -> Fx {
-    let s = setup(&[("maxSegmentDurationSec", 2), ("extraWindowSegments", extra)]).await; // 3 x TD = 6 s = 3 segments of 2 s
+    run_window_sec(6 + 2 * extra).await // 3 x TD = 6 s = 3 segments of 2 s, plus `extra` segments
+}
+
+async fn run_window_sec(window_sec: u64) -> Fx {
+    let s = setup(&[("maxSegmentDurationSec", 2), ("windowSec", window_sec)]).await;
     s.1.init(0);
     s.1.segment_start(0, SegOpts::default());
     s
@@ -973,11 +977,12 @@ async fn keeps_ge_3_x_targetduration_of_complete_segments_after_every_eviction_m
     .await;
 }
 
-/// `extraWindowSegments keeps more segments` (hls-http.test.ts:449)
+/// `extraWindowSegments keeps more segments` (hls-http.test.ts:449), ported to `hls.windowSec`: with W = 9 s above
+/// 3 x TD = 6 s the playlist lists the newest complete segments whose sum reaches W (5 x 2 s = 10 s).
 #[tokio::test]
-async fn extra_window_segments_keeps_more_segments() {
+async fn window_sec_above_3_x_td_keeps_the_newest_segments_reaching_it() {
     run(5000, async {
-        let (f, p) = run_window(2).await;
+        let (f, p) = run_window_sec(9).await;
         for m in 0..9u64 {
             if m == 0 {
                 p.init(1);
@@ -992,7 +997,7 @@ async fn extra_window_segments_keeps_more_segments() {
             );
         }
         let t = g(&f, &url(PL)).await.text();
-        assert!(t.contains("#EXT-X-MEDIA-SEQUENCE:4")); // 4..8 = 3 + 2
+        assert!(t.contains("#EXT-X-MEDIA-SEQUENCE:4")); // 4..8: 4 segments (8 s) < 9 s, 5 segments (10 s) >= 9 s
         assert_eq!(extinfs(&t).len(), 5);
         f.stop().await;
     })

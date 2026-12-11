@@ -122,7 +122,8 @@ pub struct HlsConfig {
     pub part_target_ms: u64,
     pub segment_target_ms: u64,
     pub max_segment_duration_sec: u64,
-    pub extra_window_segments: u64,
+    /// Window in seconds (`hls.windowSec`); absent: 3 x `max_segment_duration_sec`.
+    pub window_sec: u64,
     /// Absent means "derived later".
     pub hold_timeout_ms: Option<u64>,
     pub retention_ms: u64,
@@ -274,6 +275,8 @@ const MAX_TIMER_MS: f64 = 2147483647.0;
 /// `hls.maxSegmentDurationSec` upper bound: the default hold timeout is `3 * maxSegmentDurationSec * 1000` ms and is a
 /// timer, so that product must stay <= `MAX_TIMER_MS` (R1.10): floor(2147483647 / 3000).
 const MAX_SEGMENT_DURATION_SEC: f64 = 715827.0;
+/// `hls.windowSec` upper limit (design DD1): floor(2147483647 / 1000), so a window in ms stays a valid timer value.
+const MAX_WINDOW_SEC: f64 = 2147483.0;
 
 /// `PREFIX_RE = /^[A-Za-z0-9._/-]+$/` (P10 design §2: no leading "/", no ".." and no "//" are checked separately).
 fn matches_prefix_re(s: &str) -> bool {
@@ -467,7 +470,7 @@ impl Config {
             "maxSegmentDurationSec".into(),
             json!(h.max_segment_duration_sec),
         );
-        hls.insert("extraWindowSegments".into(), json!(h.extra_window_segments));
+        hls.insert("windowSec".into(), json!(h.window_sec));
         if let Some(n) = h.hold_timeout_ms {
             hls.insert("holdTimeoutMs".into(), json!(n));
         }
@@ -1008,7 +1011,7 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
             "partTargetMs",
             "segmentTargetMs",
             "maxSegmentDurationSec",
-            "extraWindowSegments",
+            "windowSec",
             "holdTimeoutMs",
             "retentionMs",
         ],
@@ -1031,6 +1034,18 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
         p.problems
             .push("hls.maxSegmentDurationSec: must be >= hls.segmentTargetMs / 1000".to_string());
     }
+    let window_sec = p.int(
+        l,
+        "hls",
+        "windowSec",
+        3.0 * max_segment_duration_sec,
+        1.0,
+        MAX_WINDOW_SEC,
+    );
+    if window_sec < 3.0 * max_segment_duration_sec {
+        p.problems
+            .push("hls.windowSec: must be >= 3 * hls.maxSegmentDurationSec".to_string());
+    }
     let hold_timeout_ms = if l.contains_key("holdTimeoutMs") {
         Some(p.int(l, "hls", "holdTimeoutMs", 0.0, 1.0, MAX_TIMER_MS))
     } else {
@@ -1040,7 +1055,7 @@ pub fn parse_config(raw: &Value) -> Result<Config, ConfigError> {
         part_target_ms: to_u64(part_target_ms),
         segment_target_ms: to_u64(segment_target_ms),
         max_segment_duration_sec: to_u64(max_segment_duration_sec),
-        extra_window_segments: to_u64(p.int_min(l, "hls", "extraWindowSegments", 0.0, 0.0)),
+        window_sec: to_u64(window_sec),
         hold_timeout_ms: hold_timeout_ms.map(to_u64),
         retention_ms: to_u64(p.int(l, "hls", "retentionMs", 60000.0, 1.0, MAX_TIMER_MS)),
     };

@@ -122,6 +122,7 @@ async fn retired_segment_grace(jump: i64) {
         let c = TokioClocks::new();
         let mut cfg = hls();
         cfg.max_segment_duration_sec = 2; // grace 3 x 2 s = 6000 ms
+        cfg.window_sec = 6;
         cfg.retention_ms = 600_000;
         let store = HlsStore::new(StoreOptions {
             hls: cfg,
@@ -506,7 +507,10 @@ async fn watchdog(jump: i64) {
             t: 5,
             no_progress_timeout_ms: NO_PROGRESS_MS,
             backlog_threshold_bytes: Some(THRESHOLD),
-            hls: Some(Box::new(|h| h.max_segment_duration_sec = 4)),
+            hls: Some(Box::new(|h| {
+                h.max_segment_duration_sec = 4;
+                h.window_sec = 12;
+            })),
             mono: Some(c.mono_clock()),
             ..Default::default()
         })

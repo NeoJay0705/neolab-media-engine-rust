@@ -100,7 +100,7 @@ fn js_number(x: f64) -> String {
 fn hls_json(h: &HlsConfig) -> Value {
     json!({
         "partTargetMs": h.part_target_ms, "segmentTargetMs": h.segment_target_ms,
-        "maxSegmentDurationSec": h.max_segment_duration_sec, "extraWindowSegments": h.extra_window_segments,
+        "maxSegmentDurationSec": h.max_segment_duration_sec, "extraWindowSegments": 0,
         "retentionMs": h.retention_ms,
     })
 }

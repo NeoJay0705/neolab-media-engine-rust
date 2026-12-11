@@ -152,6 +152,7 @@ async fn snapshot_and_incremental_messages_consecutive_ver_rendition_added_befor
             t: 1,
             hls: Some(Box::new(|h| {
                 h.max_segment_duration_sec = 4;
+                h.window_sec = 12;
                 h.retention_ms = 60000;
             })),
             ..Default::default()
@@ -489,6 +490,7 @@ async fn rig() -> (HlsStore, MetadataHub, Pipe) {
     let logger = create_logger(Some(Rc::new(|_: &str| {})), None, None);
     let mut cfg = hls();
     cfg.max_segment_duration_sec = 1;
+    cfg.window_sec = 3;
     let store = HlsStore::new(StoreOptions {
         hls: cfg,
         logger: Some(logger.clone()),
@@ -646,7 +648,10 @@ async fn a_non_reading_client_latest_stream_with_all_renditions_after_resuming_a
             n: 20,
             t: 5,
             backlog_threshold_bytes: Some(65536),
-            hls: Some(Box::new(|h| h.max_segment_duration_sec = 4)),
+            hls: Some(Box::new(|h| {
+                h.max_segment_duration_sec = 4;
+                h.window_sec = 12;
+            })),
             ..Default::default()
         })
         .await;

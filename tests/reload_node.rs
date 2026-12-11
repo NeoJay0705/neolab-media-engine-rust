@@ -3,6 +3,10 @@
 //! of key paths of Node's parsed `Config` object, so the Rust `Config` must flatten to the same leaf paths and values; the 18
 //! cases of `test/reload.test.ts` touch about 8 of about 90 key paths, hence this parity check.
 //!
+//! Key differences (design DD7 (2)): `hls.windowSec` exists only in Rust and `hls.extraWindowSegments` only in Node. The corpus
+//! carries both in `hls`; `for_node` / `for_rust` strip the key the other side does not know, and `hls.windowSec` (Rust) and
+//! `hls.extraWindowSegments` (Node) are mapped out of the compared leaf maps and `ignored` lists.
+//!
 //! One `node` subprocess parses every config of the corpus with `parseConfig`, flattens it with the same `flatten` as
 //! `src/reload/index.ts` (leaf path → `JSON.stringify` text, arrays are leaves) and runs `ignoredKeys(a, b)` for every pair.
 //! Rust does the same with `parse_config`, `to_node_json` and `ignored_keys`. Compared: (1) per config, parse success (and the
@@ -67,7 +71,7 @@ fn base(storage: Value) -> Value {
         },
         "hls": {
             "partTargetMs": 500, "segmentTargetMs": 2000, "maxSegmentDurationSec": 12, "extraWindowSegments": 2,
-            "holdTimeoutMs": 9000, "retentionMs": 60000,
+            "windowSec": 60, "holdTimeoutMs": 9000, "retentionMs": 60000,
         },
         "control": { "host": "127.0.0.1", "port": 8090, "secret": ["ctl-1", "ctl-2"] },
         "metadata": {
@@ -110,6 +114,28 @@ fn minimal() -> Value {
         "events": { "url": "http://127.0.0.1:1/events" },
         "advertise": { "mediaUrl": "http://127.0.0.1:8080", "controlUrl": "http://127.0.0.1:8090" },
     })
+}
+
+const RUST_ONLY: &str = "hls.windowSec";
+const NODE_ONLY: &str = "hls.extraWindowSegments";
+
+/// `v` without `hls.<key>`.
+fn without_hls_key(v: &Value, key: &str) -> Value {
+    let mut x = v.clone();
+    if let Some(h) = x.get_mut("hls").and_then(Value::as_object_mut) {
+        h.remove(key);
+    }
+    x
+}
+
+/// The config as given to Node's `parseConfig` (no `hls.windowSec`).
+fn for_node(v: &Value) -> Value {
+    without_hls_key(v, "windowSec")
+}
+
+/// The config as given to Rust's `parse_config` (no `hls.extraWindowSegments`).
+fn for_rust(v: &Value) -> Value {
+    without_hls_key(v, "extraWindowSegments")
 }
 
 /// Leaf paths of a raw config (arrays are leaves), in order.
@@ -355,7 +381,8 @@ fn ignored_keys_and_config_shape_match_node() {
     for _ in 0..RANDOM_PAIRS {
         pairs.push((rng.below(n), rng.below(n)));
     }
-    let input = json!({ "configs": corpus.configs, "pairs": pairs });
+    let node_configs: Vec<Value> = corpus.configs.iter().map(for_node).collect();
+    let input = json!({ "configs": node_configs, "pairs": pairs });
     let node = run_node(NODE_BODY, &input);
     let parsed = node["parsed"].as_array().unwrap();
     let ignored = node["ignored"].as_array().unwrap();
@@ -366,14 +393,21 @@ fn ignored_keys_and_config_shape_match_node() {
     let (mut accepted, mut both_rejected, mut leaf_total) = (0usize, 0usize, 0usize);
     let mut leaf_paths: BTreeSet<String> = BTreeSet::new();
     for (i, raw) in corpus.configs.iter().enumerate() {
-        let (node_ok, rust_res) = (parsed[i]["ok"].as_bool().unwrap(), parse_config(raw));
+        let (node_ok, rust_res) = (
+            parsed[i]["ok"].as_bool().unwrap(),
+            parse_config(&for_rust(raw)),
+        );
         match (node_ok, rust_res) {
             (true, Ok(cfg)) => {
                 accepted += 1;
                 let mut m = BTreeMap::new();
                 flatten(&cfg.to_node_json(), "", &mut m);
+                m.remove(RUST_ONLY);
                 let mut nm = BTreeMap::new();
                 for (k, t) in parsed[i]["leaves"].as_object().unwrap() {
+                    if k == NODE_ONLY {
+                        continue;
+                    }
                     nm.insert(
                         k.clone(),
                         serde_json::from_str::<Value>(t.as_str().unwrap()).unwrap(),
@@ -419,7 +453,7 @@ fn ignored_keys_and_config_shape_match_node() {
         }
     }
 
-    let (mut compared, mut non_empty) = (0usize, 0usize);
+    let (mut compared, mut non_empty, mut window_sec_listed) = (0usize, 0usize, 0usize);
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut presence_seen: BTreeSet<&str> = BTreeSet::new();
     for (k, &(i, j)) in pairs.iter().enumerate() {
@@ -436,7 +470,10 @@ fn ignored_keys_and_config_shape_match_node() {
             .iter()
             .map(|s| s.as_str().unwrap().to_string())
             .collect();
-        let got = ignored_keys(a, b);
+        let got_all = ignored_keys(a, b);
+        window_sec_listed += usize::from(got_all.iter().any(|k| k == RUST_ONLY));
+        let got: Vec<String> = got_all.into_iter().filter(|k| k != RUST_ONLY).collect();
+        let want: Vec<String> = want.into_iter().filter(|k| k != NODE_ONLY).collect();
         compared += 1;
         if !got.is_empty() {
             non_empty += 1;
@@ -480,6 +517,10 @@ fn ignored_keys_and_config_shape_match_node() {
         presence_seen.len(),
         3,
         "all three presence blocks are listed somewhere"
+    );
+    assert!(
+        window_sec_listed > 0,
+        "a pair differing in hls.windowSec lists it as ignored"
     );
     assert!(
         accepted > 150 && non_empty > 150,

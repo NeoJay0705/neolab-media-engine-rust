@@ -626,12 +626,13 @@ async fn metadata_hub_matches_node() {
     in_local(async {
         let mut cfg = hls();
         cfg.max_segment_duration_sec = 1;
+        cfg.window_sec = 3;
         cfg.retention_ms = 150;
         let ops = scenario();
         let input = json!({
             "now": NOW,
             "hls": {"partTargetMs": cfg.part_target_ms, "segmentTargetMs": cfg.segment_target_ms,
-                    "maxSegmentDurationSec": cfg.max_segment_duration_sec, "extraWindowSegments": cfg.extra_window_segments,
+                    "maxSegmentDurationSec": cfg.max_segment_duration_sec, "extraWindowSegments": 0,
                     "retentionMs": cfg.retention_ms},
             "metadata": {"batchMaxMessages": 100, "batchMaxWaitMs": 2, "noProgressTimeoutMs": 30000, "heartbeatIntervalMs": 60000},
             "threshold": THRESHOLD,

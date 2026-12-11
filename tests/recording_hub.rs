@@ -37,6 +37,7 @@ fn setup() -> (HlsStore, MetadataHub) {
     let logger = create_logger(Some(Rc::new(|_: &str| {})), None, None);
     let mut cfg = hls();
     cfg.max_segment_duration_sec = 1;
+    cfg.window_sec = 3;
     cfg.retention_ms = 1000;
     let store = HlsStore::new(StoreOptions {
         hls: cfg,

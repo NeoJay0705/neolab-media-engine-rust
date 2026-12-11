@@ -112,13 +112,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// `HLS` of `test/helpers/media.ts`: `partTargetMs` 500, `segmentTargetMs` 2000, `maxSegmentDurationSec` 12,
-/// `extraWindowSegments` 0, `retentionMs` 60000 (no `holdTimeoutMs`).
+/// `retentionMs` 60000 (no `holdTimeoutMs`); `window_sec` is 3 x `max_segment_duration_sec`.
 pub fn hls() -> HlsConfig {
     HlsConfig {
         part_target_ms: 500,
         segment_target_ms: 2000,
         max_segment_duration_sec: 12,
-        extra_window_segments: 0,
+        window_sec: 36,
         hold_timeout_ms: None,
         retention_ms: 60000,
     }

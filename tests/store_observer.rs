@@ -24,6 +24,7 @@ use neolab_media_engine::media::rendition::{PipelineOutput, RenditionRole};
 fn cfg() -> HlsConfig {
     HlsConfig {
         max_segment_duration_sec: 1,
+        window_sec: 3,
         retention_ms: 50,
         ..hls()
     }

@@ -593,7 +593,7 @@ fn loads_config_example_json_with_defaults_frozen() {
                 part_target_ms: 500,
                 segment_target_ms: 2000,
                 max_segment_duration_sec: 12,
-                extra_window_segments: 0,
+                window_sec: 36,
                 hold_timeout_ms: None,
                 retention_ms: 60000
             },
@@ -767,17 +767,93 @@ fn rejects_non_positive_non_integer_ms_and_max_message_bytes() {
     );
 }
 
-/// Node `test/config.test.ts:255`: "rejects invalid extraWindowSegments"
+/// V1 (a): `hls.windowSec` absent resolves to 3 x `maxSegmentDurationSec` (field and `to_node_json`).
 #[test]
-fn rejects_invalid_extra_window_segments() {
+fn v1_window_sec_absent_resolves_to_3_x_max_segment_duration_sec() {
+    let ctx = Ctx::new();
+    let c = ctx.load(&base());
+    assert_eq!(c.hls.window_sec, 36);
+    assert_eq!(c.to_node_json()["hls"]["windowSec"], json!(36));
+    let c = ctx.load(&with("hls", json!({ "maxSegmentDurationSec": 4 })));
+    assert_eq!(c.hls.window_sec, 12);
+    assert_eq!(c.to_node_json()["hls"]["windowSec"], json!(12));
+    let c = ctx.load(&with(
+        "hls",
+        json!({ "maxSegmentDurationSec": 4, "windowSec": 50 }),
+    ));
+    assert_eq!(c.hls.window_sec, 50);
+    assert_eq!(c.to_node_json()["hls"]["windowSec"], json!(50));
+    assert!(c.to_node_json()["hls"].get("extraWindowSegments").is_none());
+}
+
+/// V1 (b): `hls.windowSec` below 3 x `maxSegmentDurationSec` is rejected with the exact text; 3 x TD is accepted.
+#[test]
+fn v1_rejects_window_sec_below_3_x_max_segment_duration_sec() {
     let ctx = Ctx::new();
     contains(
-        &ctx.problems(&with("hls", json!({ "extraWindowSegments": -1 }))),
-        "hls.extraWindowSegments",
+        &ctx.problems(&with(
+            "hls",
+            json!({ "maxSegmentDurationSec": 4, "windowSec": 11 }),
+        )),
+        "hls.windowSec: must be >= 3 * hls.maxSegmentDurationSec",
     );
     contains(
-        &ctx.problems(&with("hls", json!({ "extraWindowSegments": 0.5 }))),
-        "hls.extraWindowSegments",
+        &ctx.problems(&with("hls", json!({ "windowSec": 35 }))),
+        "hls.windowSec: must be >= 3 * hls.maxSegmentDurationSec",
+    );
+    let c = ctx.load(&with(
+        "hls",
+        json!({ "maxSegmentDurationSec": 4, "windowSec": 12 }),
+    ));
+    assert_eq!(c.hls.window_sec, 12);
+}
+
+/// V1 (c): `hls.windowSec` 2147484 is rejected with the range error, 2147483 is accepted; 0 and 1.5 are rejected.
+#[test]
+fn v1_window_sec_range_up_to_2147483() {
+    let ctx = Ctx::new();
+    contains(
+        &ctx.problems(&with("hls", json!({ "windowSec": 2147484 }))),
+        "hls.windowSec: must be an integer 1..2147483",
+    );
+    let c = ctx.load(&with("hls", json!({ "windowSec": 2147483 })));
+    assert_eq!(c.hls.window_sec, 2147483);
+    contains(
+        &ctx.problems(&with("hls", json!({ "windowSec": 0 }))),
+        "hls.windowSec: must be an integer 1..2147483",
+    );
+    contains(
+        &ctx.problems(&with("hls", json!({ "windowSec": 1.5 }))),
+        "hls.windowSec: must be an integer 1..2147483",
+    );
+}
+
+/// V1 (d): `hls.extraWindowSegments` is removed: the config fails as an unknown key.
+#[test]
+fn v1_rejects_extra_window_segments_as_unknown_key() {
+    let ctx = Ctx::new();
+    contains(
+        &ctx.problems(&with("hls", json!({ "extraWindowSegments": 0 }))),
+        "hls.extraWindowSegments: unknown key",
+    );
+}
+
+/// V1 (e): a reload that changes only `hls.windowSec` lists `hls.windowSec` as ignored (and nothing else).
+#[test]
+fn v1_reload_changing_window_sec_lists_it_as_ignored() {
+    let ctx = Ctx::new();
+    let a = ctx.load(&with("hls", json!({ "windowSec": 60 })));
+    let b = ctx.load(&with("hls", json!({ "windowSec": 61 })));
+    assert_eq!(
+        neolab_media_engine::reload::ignored_keys(&a, &b),
+        vec!["hls.windowSec".to_string()]
+    );
+    assert!(neolab_media_engine::reload::ignored_keys(&a, &a).is_empty());
+    // default (36) against an explicit value
+    let d = ctx.load(&base());
+    assert_eq!(
+        neolab_media_engine::reload::ignored_keys(&d, &a),
+        vec!["hls.windowSec".to_string()]
     );
 }
 
