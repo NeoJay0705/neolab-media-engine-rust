@@ -1,7 +1,7 @@
 # HLS retention — Design
 
-Status: DRAFT round 2 (2026-12-11): the read-only review by review-agent-fable is applied (§6); A1, A2, A3 and U1 wait
-for the user. Requirements: `docs/20261210-1653_hls-retention_requirements.md` (CONFIRMED, round 8). Tasks:
+Status: CONFIRMED by the user on 2026-12-11 (round 2, A1, A2, A3 and U1 as recommended; the read-only review by
+review-agent-fable is applied, §6). Requirements: `docs/20261210-1653_hls-retention_requirements.md` (CONFIRMED, round 8). Tasks:
 `docs/20261211-2330_hls-retention_tasks.md`.
 
 ## 1. Facts used by the design (checked 2026-12-11)
@@ -71,3 +71,4 @@ without media (A1); B8 ceil and re-listed parts (DD3); B9 names and texts (`to_n
 the requirements); B10 `recording_s3` not needed, T5 does not need T3, T7 evidence (V4, tasks). Verification merged:
 the round 1 V2 (window) joins V2 (availability); the round 1 statement "default playlists unchanged" is covered by the
 unchanged Node-parity comparisons in V4.
+Round 2 confirmed by the user (2026-12-11); requirements H1, H2, H3 updated (T0).

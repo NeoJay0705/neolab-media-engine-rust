@@ -2,7 +2,8 @@
 
 Status: CONFIRMED by the user on 2026-12-11 (round 6), after the read-only review (review-agent-neon), which decided
 every open item at the user's request; the main agent checked and accepted the findings and decisions (§6). Round 7
-(user): `hls.extraWindowSegments` is removed (H5, D4); O1 accepted (H3 in W only). Next: the design.
+(user): `hls.extraWindowSegments` is removed (H5, D4); O1 accepted (H3 in W only). Round 10 (user): A1, A2, A3 of the
+design review accepted (H1, H2, H3). Design: `docs/20261211-2330_hls-retention_design.md`.
 
 ## 1. Goal
 
@@ -30,15 +31,15 @@ rules of the HLS 2nd edition, which also covers the Partial Segments that formul
 
 - H1 Window by time: each rendition's playlist lists the newest complete segments whose sum reaches at least W
   seconds, plus the open segment. W is set in seconds, defaults to 3 × TD, and is not reloadable (like the other
-  `hls.*` keys). W below 3 × TD, or so large that a derived H2 deadline in ms exceeds the engine's timer limit
-  (2147483647, R1.10), is a configuration error at start.
+  `hls.*` keys). W below 3 × TD or above 2147483 (W in ms within the timer limit 2147483647, R1.10) is a
+  configuration error at start.
 - H2 Availability is derived, not set: on the monotonic clock, a complete segment (its parts and the whole segment)
   stays readable until both deadlines of F3 have passed, each plus a fixed margin M = 5 s:
   (1) Media Segment: the time it first appeared in the playlist + its duration + the duration of the longest playlist
   that contained it (sum of complete segments); (2) Partial Segments: the time its EXT-X-PART tags left the playlist
-  + 3 × TD. No setting lowers either deadline.
-- H3 Retention and sizing: a segment is removed once both H2 deadlines have passed, without waiting for the next
-  segment end. Under real-time input, media kept per rendition is at most max(W + 3 × S_max, 6 × TD + S_max + P) + M,
+  + 3 × TD. In any case it stays readable at least M after it leaves the playlist. No setting lowers a deadline.
+- H3 Retention and sizing: a segment is removed at the first part, segment end or lookup after its H2 deadlines,
+  without waiting for the next segment end; a rendition that receives no media adds no media. Under real-time input, media kept per rendition is at most max(W + 3 × S_max, 6 × TD + S_max + P) + M,
   where S_max is the longest segment expected (≤ TD) and P = `hls.partTargetMs` / 1000. `docs/operations.md` §6 states
   this rule and its real-time input assumption.
 - H4 Settings: W plus the existing `hls.maxSegmentDurationSec`, `hls.segmentTargetMs` and `rtmp.timestampJumpMs`;
@@ -109,3 +110,5 @@ dropping L from the stated bound) and removed `hls.extraWindowSegments` without 
 Round 8 (2026-12-11): the user accepted O1; H3 states the bound in W only (GOP 2 s profile 41 s, exact peak 39 s).
 Round 9 (2026-12-11): F10 corrected by the design review (`transcode-e2e.ts` added). The design review proposes A1
 (H3 wording), A2 (H1 limit) and A3 (H2 floor), waiting for the user (design §5).
+Round 10 (2026-12-11): the user accepted A1 (H3 wording), A2 (H1 limit W ≤ 2147483) and A3 (H2 floor: at least M after
+leaving the playlist).
